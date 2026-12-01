@@ -22,7 +22,7 @@ import hashlib
 from urllib.request import urlopen
 from collections.abc import Callable
 
-from app.settings import settings
+from app.settings import DEFAULT_OUTPUT_LIMIT_BYTES, settings
 from app.cpu_pool import production_pool
 from app.runtime_policy import JAVA, JAVAC, PYTHON, jvm_heap_mb, with_runtime_limits
 from app.object_urls import resolve_object_url
@@ -30,12 +30,11 @@ from app.object_urls import resolve_object_url
 
 _isolate_box_counter = itertools.count()
 _sigxfsz = getattr(signal, "SIGXFSZ", None)
-_output_limit_returncodes = {125}
 FULL_VERIFICATION = "editor-judge-full-v1"
 ZOJ_FULL_VERIFICATION = "zoj-judge-full-v1"
 ZOJ_SUBTASKS = "zoj-judge-subtasks-v1"
 REFERENCE_OUTPUT = "editor-reference-output-v1"
-MAX_REFERENCE_OUTPUT_BYTES = 128 * 1024 * 1024
+MAX_REFERENCE_OUTPUT_BYTES = DEFAULT_OUTPUT_LIMIT_BYTES
 MAX_CASE_OUTPUT_BYTES = 256 * 1024
 MAX_RUN_OUTPUT_BYTES = 16 * 1024 * 1024
 
@@ -46,9 +45,6 @@ def reference_output(job):
             and job.get("submission", {}).get("submission_kind") == "editor_verification"
             and len(job.get("testcases", [])) == 1)
 
-
-if _sigxfsz is not None:
-    _output_limit_returncodes.add(-int(_sigxfsz))
 
 _LANGUAGE_TIME_LIMIT_ADJUSTMENTS: dict[str, tuple[float, int]] = {
     "java8": (2.0, 1000),
@@ -309,7 +305,7 @@ class JudgeExecutor:
             return self._execution_result("accepted", None, completed=completed)
         if completed.returncode == 124:
             return self._execution_result("time_limit_exceeded", "time limit exceeded", completed=completed)
-        if completed.returncode in _output_limit_returncodes:
+        if getattr(completed, "output_limit_exceeded", False):
             return self._execution_result("output_limit_exceeded", "output limit exceeded", completed=completed)
         if self._is_memory_limit_result(completed):
             return self._execution_result("memory_limit_exceeded", "memory limit exceeded", completed=completed)
@@ -565,11 +561,11 @@ class JudgeExecutor:
                                 else part for part in command]
             print(f"[judge-agent] job={job_id} testcase={order} stage=run:start", flush=True)
             runner = self
-            if job.get("submission", {}).get("submission_kind") == "editor_verification":
-                # A per-case copy keeps concurrent contest output limits intact.
+            if reference_output(job):
+                # The reference artifact retains the full output within its storage cap.
                 runner = copy.copy(self)
-                runner.output_limit_bytes = 128 * 1024**2
-                runner.output_capture_limit_bytes = MAX_REFERENCE_OUTPUT_BYTES if reference_output(job) else MAX_CASE_OUTPUT_BYTES
+                runner.output_limit_bytes = min(self.output_limit_bytes, MAX_REFERENCE_OUTPUT_BYTES)
+                runner.output_capture_limit_bytes = MAX_REFERENCE_OUTPUT_BYTES
             completed = runner._run_command(
                 case_command,
                 case_dir,
@@ -613,11 +609,11 @@ class JudgeExecutor:
                             and timing.status in {"OK", "RE"} and timing.timeout_origin is None)
         if completed.returncode == 124 and not program_exit_124:
             return outcome(self._execution_result("time_limit_exceeded", f"time limit exceeded on testcase {order}", order, runtime_ms=runtime_ms, memory_kb=memory_kb))
-        if completed.returncode in _output_limit_returncodes:
+        if getattr(completed, "output_limit_exceeded", False):
             return outcome(self._execution_result("output_limit_exceeded", f"output limit exceeded on testcase {order}", order, runtime_ms=runtime_ms, memory_kb=memory_kb))
-        if self._is_memory_limit_result(completed):
-            return outcome(self._execution_result("memory_limit_exceeded", f"memory limit exceeded on testcase {order}", order, runtime_ms=runtime_ms, memory_kb=memory_kb))
         if completed.returncode != 0:
+            if self._is_memory_limit_result(completed):
+                return outcome(self._execution_result("memory_limit_exceeded", f"memory limit exceeded on testcase {order}", order, runtime_ms=runtime_ms, memory_kb=memory_kb))
             return outcome(self._execution_result("runtime_error", (completed.stderr or completed.stdout)[-4000:], order, runtime_ms=runtime_ms, memory_kb=memory_kb))
         if reference_output(job):
             return outcome(self._execution_result("accepted", None, runtime_ms=runtime_ms, memory_kb=memory_kb))
@@ -638,9 +634,7 @@ class JudgeExecutor:
             if checker_result:
                 return outcome(self._execution_result(checker_result.status, checker_result.message, checker_result.failed_testcase_order, runtime_ms=runtime_ms, memory_kb=memory_kb))
             return outcome(self._execution_result("accepted", None, runtime_ms=runtime_ms, memory_kb=memory_kb))
-        expected = self._normalize_output(expected_text)
-        actual = self._normalize_output(completed.stdout)
-        if actual != expected:
+        if not self._outputs_match(expected_text, completed.stdout):
             return outcome(
                 self._execution_result(
                     "wrong_answer",
@@ -961,8 +955,25 @@ class JudgeExecutor:
             return max(int(value), 16)
         return self._problem_memory_limit_mb(job)
 
-    def _normalize_output(self, value: str) -> str:
-        return "\n".join(line.rstrip() for line in value.replace("\r\n", "\n").strip().split("\n"))
+    @staticmethod
+    def _normalized_output_lines(value: str):
+        value = value.strip()
+        start = 0
+        while (end := value.find("\n", start)) != -1:
+            yield value[start:end].rstrip()
+            start = end + 1
+        yield value[start:]
+
+    def _outputs_match(self, expected: str, actual: str) -> bool:
+        if expected == actual:
+            return True
+        # Keep existing whitespace rules without collecting all lines in memory.
+        return all(
+            left == right
+            for left, right in itertools.zip_longest(
+                self._normalized_output_lines(expected), self._normalized_output_lines(actual),
+            )
+        )
 
     def _run_command(
         self,
@@ -1020,10 +1031,12 @@ class JudgeExecutor:
                     last_memory_sample_at = now
                     sample = self._memory_sample_kb(process.pid, mode, sandbox_container_id)
                     peak_memory_kb = self._max_metric(peak_memory_kb, sample)
-                if self._file_size(stdout_file) > self.output_limit_bytes or self._file_size(stderr_file) > self.output_limit_bytes:
+                if self._exceeds_output_limit(stdout_file, stderr_file):
                     if returncode is None:
                         self._terminate_process(process)
-                    return self._completed_process(command, 125, stdout_file, stderr_file, started_at, peak_memory_kb, baseline_child_rss_kb)
+                    completed = self._completed_process(command, 125, stdout_file, stderr_file, started_at, peak_memory_kb, baseline_child_rss_kb)
+                    completed.output_limit_exceeded = True
+                    return completed
                 if returncode is not None:
                     sample = self._memory_sample_kb(process.pid, mode, sandbox_container_id)
                     peak_memory_kb = self._max_metric(peak_memory_kb, sample)
@@ -1099,7 +1112,8 @@ class JudgeExecutor:
                 f"--wall-time={wall_time_seconds}",
                 "--extra-time=0",
                 f"--cg-mem={memory_limit_mb * 1024}",
-                f"--fsize={max(1, self.output_limit_bytes // 1024)}",
+                # Leave space for evidence of byte N+1 even if the program catches EFBIG.
+                f"--fsize={self.output_limit_bytes // 1024 + 1}",
                 f"--processes={settings.sandbox_pids_limit}",
                 *self._isolate_system_dir_args(command),
                 f"--dir={mount_root}={mount_root}:rw",
@@ -1136,7 +1150,12 @@ class JudgeExecutor:
                 ), timeout_origin="unknown")
                 return completed
             returncode = self._isolate_returncode(meta)
-            if self._file_size(stdout_file) > self.output_limit_bytes or self._file_size(stderr_file) > self.output_limit_bytes:
+            output_limit_exceeded = self._exceeds_output_limit(stdout_file, stderr_file) or (
+                meta.get("status") == "SG"
+                and _sigxfsz is not None
+                and meta.get("exitsig") == str(int(_sigxfsz))
+            )
+            if output_limit_exceeded:
                 returncode = 125
             completed = self._completed_process(
                 command,
@@ -1151,6 +1170,7 @@ class JudgeExecutor:
             completed.execution_timing = self._isolate_execution_timing(
                 meta, timeout_seconds, wall_time_seconds,
             )
+            completed.output_limit_exceeded = output_limit_exceeded
             return completed
         except FileNotFoundError as error:
             return subprocess.CompletedProcess(command, 127, "", str(error))
@@ -1454,3 +1474,6 @@ class JudgeExecutor:
 
     def _file_size(self, file) -> int:
         return os.fstat(file.fileno()).st_size
+
+    def _exceeds_output_limit(self, *files) -> bool:
+        return any(self._file_size(file) > self.output_limit_bytes for file in files)

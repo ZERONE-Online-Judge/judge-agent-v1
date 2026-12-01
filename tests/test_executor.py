@@ -447,6 +447,50 @@ def test_output_limit_exceeded(tmp_path: Path):
     assert result.status == "output_limit_exceeded"
 
 
+def test_program_exit_125_is_a_runtime_error_without_output_evidence(tmp_path):
+    result = JudgeExecutor(tmp_path, sandbox_mode="local").judge({
+        "judge_job_id": "program-exit-125",
+        "submission": {"language": "python313", "source_code": "raise SystemExit(125)"},
+    })
+    assert result.status == "runtime_error"
+
+
+@pytest.mark.parametrize(("size", "status", "exit_field", "limit_hit"), [
+    (1024, "OK", "exitcode:0", False),
+    (1025, "RE", "exitcode:1", True),
+    (1024, "RE", "exitcode:125", False),
+    (1024, "SG", "exitsig:25", True),
+])
+def test_isolate_retains_output_limit_evidence(tmp_path, monkeypatch, size, status, exit_field, limit_hit):
+    executor = JudgeExecutor(tmp_path, sandbox_mode="isolate", output_limit_bytes=1024)
+
+    def isolate(command, **kwargs):
+        if "--run" in command:
+            assert "--fsize=2" in command
+            meta_path = next(part.split("=", 1)[1] for part in command if part.startswith("--meta="))
+            Path(meta_path).write_text(f"status:{status}\ntime:0.1\n{exit_field}\n", encoding="utf-8")
+            kwargs["stdout"].write(b"x" * size)
+            kwargs["stdout"].flush()
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("app.executor.subprocess.run", isolate)
+    completed = executor._run_isolate_box(["fixture"], tmp_path, 1.0, "", tmp_path, 128, 0)
+    assert completed.output_limit_exceeded is limit_hit
+    assert completed.stdout_size == size
+
+
+@pytest.mark.parametrize(("expected", "actual", "matches"), [
+    (" abc \r\n\n def   \n", "abc\n\n def", True),
+    ("\u2000\n\r\t", "", True),
+    ("a\rb", "a\nb", False),
+    ("a\n b", "a\nb", False),
+    ("a\nb\n", "a\n\nb", False),
+])
+def test_output_comparison_preserves_existing_whitespace_rules(tmp_path, expected, actual, matches):
+    executor = JudgeExecutor(tmp_path, sandbox_mode="local")
+    assert executor._outputs_match(expected, actual) is matches
+
+
 def test_isolate_meta_maps_timeout_to_tle(tmp_path: Path):
     executor = JudgeExecutor(tmp_path, sandbox_mode="isolate")
 

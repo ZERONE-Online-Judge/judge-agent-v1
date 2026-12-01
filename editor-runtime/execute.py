@@ -36,7 +36,17 @@ if not config.get("interactive"):
 
 
 def command(uid, cpu_ms, output_bytes, evidence, args):
-    return ["/opt/editor/launch", str(uid), str(cpu_ms), str(output_bytes), str(evidence), "--", *args]
+    # Keep one overflow byte as evidence, including for languages that catch EFBIG.
+    return ["/opt/editor/launch", str(uid), str(cpu_ms), str(output_bytes + 1), str(evidence), "--", *args]
+
+
+def read_log(path):
+    with path.open("rb") as stream:
+        return stream.read(32768).decode("utf-8", "replace")
+
+
+def oversized(path, limit):
+    return not path.is_symlink() and path.is_file() and path.stat().st_size > limit
 
 
 def process_usage(pid):
@@ -130,8 +140,10 @@ if config.get("interactive"):
             os.chown(file, uid, uid)
         directory.chmod(0o700)
         os.chown(directory, uid, uid)
-    interactor_log = (root / ".interactor-log").open("wb")
-    candidate_log = (root / ".stderr").open("wb")
+    interactor_log_path = root / ".interactor-log"
+    error_path = root / ".stderr"
+    interactor_log = interactor_log_path.open("wb")
+    candidate_log = error_path.open("wb")
     read_a, write_a = os.pipe()
     read_b, write_b = os.pipe()
     actor_evidence, evidence = root / ".actor-metrics", root / ".solution-metrics"
@@ -148,25 +160,23 @@ if config.get("interactive"):
         stop(actor)
         actor.wait()
     result["interactor_exit_code"] = json.loads(actor_evidence.read_text())["exit_code"] if actor_evidence.exists() and actor_evidence.stat().st_size else actor.returncode
-    transcript = interactor_dir / "transcript"
-    if transcript.exists() and transcript.is_file() and not transcript.is_symlink():
-        (root / ".output").write_bytes(transcript.read_bytes()[:output_bytes])
-    result["interactor_log"] = (root / ".interactor-log").read_bytes()[:32768].decode("utf-8", "replace")
+    output_path = interactor_dir / "transcript"
+    output_paths = (output_path, error_path, interactor_log_path)
+    result["interactor_log"] = read_log(interactor_log_path)
 else:
     input_path = root / ".input"
-    output_path, error_path = root / ".output", root / ".stderr"
-    with input_path.open("rb") as input_stream, output_path.open("wb") as output_stream, error_path.open("wb") as error_stream:
+    stdout_path, error_path = root / ".output", root / ".stderr"
+    with input_path.open("rb") as input_stream, stdout_path.open("wb") as output_stream, error_path.open("wb") as error_stream:
         evidence = root / ".solution-metrics"
         proc = subprocess.Popen(command(1000, cpu_ms, output_bytes, evidence, config["command"]), stdin=input_stream, stdout=output_stream, stderr=error_stream,
             env=env, cwd=run_dir, start_new_session=True)
         result = supervise(proc, cpu_ms, memory_mb, wall_seconds, evidence)
-if not config.get("interactive") and config.get("output_file", "stdout") != "stdout":
-    named = run_dir / config["output_file"]
-    if named.is_file() and not named.is_symlink():
-        (root / ".output").write_bytes(named.read_bytes()[:output_bytes])
-    else:
-        (root / ".output").write_bytes(b"")
-result["stderr"] = (root / ".stderr").read_bytes()[:32768].decode("utf-8", "replace")
+    output_file = config.get("output_file", "stdout")
+    output_path = stdout_path if output_file == "stdout" else run_dir / output_file
+    output_paths = (stdout_path, error_path, output_path)
+if any(oversized(path, output_bytes) for path in output_paths):
+    result["status"] = "output-limit"
+result["stderr"] = read_log(error_path)
 if result["status"] == "ok" and result["exit_code"] != 0 and any(token in result["stderr"] for token in ["MemoryError", "OutOfMemoryError", "std::bad_alloc", "Fatal RPython error: out of memory"]):
     result["status"] = "memory-limit"
 def encoded(path, limit):
@@ -175,7 +185,7 @@ def encoded(path, limit):
     with path.open("rb") as stream:
         return base64.b64encode(stream.read(limit)).decode("ascii")
 
-result["output_base64"] = encoded(root / ".output", output_bytes)
+result["output_base64"] = encoded(output_path, output_bytes)
 artifacts = {}
 if config.get("compile_language") and result["status"] == "ok" and result["exit_code"] == 0:
     language = config["compile_language"]

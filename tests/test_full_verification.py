@@ -126,9 +126,10 @@ else:
     assert base64.b64decode(result.testcase_results[-1]['output_base64']) == b'ok\n'
 
 
-def test_large_editor_stdout_does_not_change_contest_output_limit(tmp_path):
+def test_contest_and_editor_accept_the_same_large_output(tmp_path):
     size = 17 * 1024**2
-    executor = JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1, output_limit_bytes=10*1024**2)
+    executor = JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1)
+    assert executor.output_limit_bytes == 128 * 1024**2
     def job(kind):
         return {'judge_job_id': 'large-output-'+kind, 'collect_all_results': True,
                 'submission': {'submission_kind': kind, 'language':'python313',
@@ -139,7 +140,36 @@ def test_large_editor_stdout_does_not_change_contest_output_limit(tmp_path):
     assert editor.status == 'accepted'
     assert editor.testcase_results[0]['output_total_bytes'] == size
     assert editor.testcase_results[0]['output_truncated']
-    assert executor.output_limit_bytes == 10*1024**2
     participant = executor.judge(job('participant'))
-    assert participant.status == 'output_limit_exceeded'
-    assert executor.output_limit_bytes == 10*1024**2
+    assert participant.status == 'accepted'
+    verification = executor.judge(job('operator_test'))
+    assert verification.status == 'accepted'
+    assert verification.testcase_results[0]['output_total_bytes'] == size
+    assert verification.testcase_results[0]['output_truncated']
+
+
+@pytest.mark.parametrize("kind", ["participant", "operator_test", "editor_verification"])
+@pytest.mark.parametrize(("extra", "expected"), [(0, "accepted"), (1, "output_limit_exceeded")])
+def test_judge_roles_share_the_exact_output_boundary(tmp_path, kind, extra, expected):
+    limit = 1024**2
+    executor = JudgeExecutor(tmp_path, sandbox_mode="local", output_limit_bytes=limit)
+    result = executor.judge({
+        "judge_job_id": "output-boundary",
+        "collect_all_results": True,
+        "submission": {
+            "submission_kind": kind,
+            "language": "python313",
+            "source_code": f'import sys; sys.stdout.buffer.write(b"x" * {limit + extra})',
+        },
+        "testcases": [{
+            "display_order": 1,
+            "input_text": "",
+            "output_text": "x" * limit,
+            "input_storage_key": "in",
+            "output_storage_key": "out",
+        }],
+    })
+    assert result.status == expected
+    if kind != "participant":
+        assert result.testcase_results[0]["output_total_bytes"] == limit + extra
+        assert len(base64.b64decode(result.testcase_results[0]["output_base64"])) == 256 * 1024

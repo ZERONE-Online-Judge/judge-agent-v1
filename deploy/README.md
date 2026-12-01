@@ -96,6 +96,12 @@ cp env/judge-agent.env.example env/judge-agent.env
 
 동시 실행량은 대략 `JUDGE_TOTAL_SLOTS * JUDGE_TESTCASE_PARALLELISM`입니다. 현재 10 vCPU 채점 VM은 긴 테스트 묶음의 지연 시간과 실행 안정성을 함께 고려해 `JUDGE_TOTAL_SLOTS=1`, `JUDGE_TESTCASE_PARALLELISM=4`를 사용합니다.
 
+콘테스트 제출·검증과 에디터 채점의 출력 한도는 테스트케이스마다 stdout과
+stderr 각각 128 MiB입니다. 일반 검증 기록에 남기는 출력은 테스트당 256 KiB,
+실행당 16 MiB까지이며, 에디터 정답 생성은 생성 파일을 128 MiB까지 보존합니다.
+별도의 운영 환경에서 실행 한도를 조정하려면 Compose를 호출하는 환경 또는
+Compose 보간용 `.env`에 `JUDGE_OUTPUT_LIMIT_BYTES`를 지정합니다.
+
 isolate가 기록한 CPU 시간을 공식 실행 시간으로 사용합니다. CPU 시간과 실제 경과
 시간은 각각 보관하며, CPU 측정값이 없다고 경과 시간을 CPU 사용량으로 간주하지
 않습니다. wall-time은 CPU 제한의 3배 또는 CPU 제한에 2초를 더한 값 중 큰 값으로

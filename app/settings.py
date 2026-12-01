@@ -3,6 +3,9 @@ import os
 from pathlib import Path
 
 
+DEFAULT_OUTPUT_LIMIT_BYTES = 128 * 1024**2
+
+
 @dataclass(frozen=True)
 class Settings:
     internal_api_base_url: str = os.getenv("INTERNAL_API_BASE_URL", "http://127.0.0.1:8000/api").rstrip("/")
@@ -12,7 +15,7 @@ class Settings:
     cpu_pinning: bool = os.getenv("JUDGE_CPU_PINNING", "true").lower() == "true"
     testcase_parallelism: int = int(os.getenv("JUDGE_TESTCASE_PARALLELISM", "4"))
     work_root: Path = Path(os.getenv("JUDGE_WORK_ROOT", "/tmp/zerone-judge"))
-    agent_version: str = "0.3.3"
+    agent_version: str = "0.3.4"
     editor_runtime_image: str = os.getenv("JUDGE_EDITOR_RUNTIME_IMAGE", "zoj-editor-runtime:agent-v1")
     editor_renderer_image: str = os.getenv("JUDGE_EDITOR_RENDERER_IMAGE", "zoj-editor-renderer:agent-v1")
     poll_interval_seconds: float = float(os.getenv("JUDGE_POLL_INTERVAL_SECONDS", "1"))
@@ -26,7 +29,7 @@ class Settings:
     sandbox_pids_limit: int = int(os.getenv("JUDGE_SANDBOX_PIDS_LIMIT", "128"))
     isolate_box_id_base: int = int(os.getenv("JUDGE_ISOLATE_BOX_ID_BASE", "100"))
     isolate_box_id_count: int = int(os.getenv("JUDGE_ISOLATE_BOX_ID_COUNT", "1000"))
-    output_limit_bytes: int = int(os.getenv("JUDGE_OUTPUT_LIMIT_BYTES", str(10 * 1024 * 1024)))
+    output_limit_bytes: int = int(os.getenv("JUDGE_OUTPUT_LIMIT_BYTES", str(DEFAULT_OUTPUT_LIMIT_BYTES)))
     run_once: bool = os.getenv("JUDGE_RUN_ONCE", "false").lower() == "true"
 
 

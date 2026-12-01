@@ -78,6 +78,33 @@ print('SAFE')
     assert result['status']=='memory-limit'
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr", "answer.out"])
+@pytest.mark.parametrize(("extra", "expected"), [(0, "ok"), (2, "output-limit")])
+def test_native_output_boundary_including_caught_efbig(native, stream, extra, expected):
+    limit = 4096
+    code = f"""
+import errno
+import os
+
+stream = {stream!r}
+descriptor = (1 if stream == "stdout" else 2 if stream == "stderr"
+              else os.open(stream, os.O_WRONLY | os.O_CREAT, 0o600))
+remaining = {limit + extra}
+while remaining:
+    try:
+        remaining -= os.write(descriptor, b"x" * remaining)
+    except OSError as error:
+        if error.errno != errno.EFBIG:
+            raise
+        break
+""".encode()
+    output_file = "answer.out" if stream == "answer.out" else "stdout"
+    result = native(wire({"run.py": code}, ["python3", "run.py"], output_bytes=limit, output_file=output_file))
+    assert result["status"] == expected
+    assert result["exit_code"] == 0
+    assert base64.b64decode(result["output_base64"]) == (b"" if stream == "stderr" else b"x" * limit)
+
+
 def test_native_interactive_execution_keeps_actor_separate(native):
     value=wire({'solution/sum.py':b'x=int(input());print(x*2,flush=True)\n',
                 'interactor/actor.py':b'import sys\nx=int(open(sys.argv[1]).read());print(x,flush=True);assert int(input())==2*x\n',
