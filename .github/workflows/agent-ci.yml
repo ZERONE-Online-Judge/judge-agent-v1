@@ -12,11 +12,20 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install pytest
       - run: python -m pytest -q
+      - name: Reserve disk for the pinned toolchains
+        run: |
+          # These unused SDKs exist only on the disposable GitHub-hosted VM.
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+          available_kb=$(df --output=avail -k / | tail -1)
+          test "$available_kb" -ge 30000000
       - name: Build and verify the actual agent image
         run: |
           docker build -t zoj-judge-agent:ci .
           docker run --rm --network none --entrypoint docker zoj-judge-agent:ci --version
-      - run: docker build -t zoj-editor-runtime:agent-v1 editor-runtime
-      - run: docker build -t zoj-editor-renderer:agent-v1 -f editor-runtime/Renderer.Dockerfile editor-runtime
+      - name: Build the pinned Editor execution images
+        run: |
+          catalog_tag="catalog-$(python -c 'from app.judge_catalog import CATALOG_DIGEST; print(CATALOG_DIGEST[:24])')"
+          docker build -t "zoj-editor-runtime:$catalog_tag" editor-runtime
+          docker build -t "zoj-editor-renderer:$catalog_tag" -f editor-runtime/Renderer.Dockerfile editor-runtime
       - name: Verify actual Editor execution and isolation
         run: RUN_EDITOR_EXECUTOR_TESTS=1 python -m pytest -q tests/test_editor_executor.py

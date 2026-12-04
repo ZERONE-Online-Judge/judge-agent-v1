@@ -1,3 +1,4 @@
+from catalog_test_fixtures import versioned
 import json
 from unittest.mock import Mock
 
@@ -22,7 +23,7 @@ def test_empty_test_based_job_fails_before_compile_or_execution(tmp_path, monkey
     prepare, run = Mock(), Mock()
     monkeypatch.setattr(executor, '_prepare_command', prepare)
     monkeypatch.setattr(executor, '_run_final', run)
-    result = executor.judge(job)
+    result = executor.judge(versioned(job))
     assert result.status == 'system_error' and '채점할 활성 테스트가 없습니다' in result.message
     assert result.testcase_results is None
     prepare.assert_not_called(); run.assert_not_called()
@@ -36,15 +37,19 @@ def test_bundle_hydration_can_supply_a_nonempty_suite(tmp_path, monkeypatch):
     monkeypatch.setattr(executor, '_prepare_command', lambda *a: ['program'])
     run = Mock(return_value=ExecutionResult('accepted'))
     monkeypatch.setattr(executor, '_run_testcases', run)
-    result = executor.judge({'judge_job_id': 'hydrated', 'bundle_url': 'fixture://suite', 'testcases': [],
-                             'submission': {'language': 'python313', 'source_code': 'print(42)'}})
+    result = executor.judge(versioned({'judge_job_id': 'hydrated', 'bundle_url': 'fixture://suite', 'testcases': [],
+                             'submission': {'language': 'python313', 'source_code': 'print(42)'}}))
     assert result.status == 'accepted' and run.call_args.args[3] == [case]
 
 
 def test_failed_bundle_without_testcases_never_runs_empty_stdin(tmp_path, monkeypatch, capsys):
     executor = JudgeExecutor(tmp_path, sandbox_mode='local')
     monkeypatch.setattr(executor, '_read_object_bytes', Mock(side_effect=OSError('fixture unavailable token=PRIVATE_TOKEN')))
-    result = executor.judge({'judge_job_id': 'missing-bundle', 'bundle_url': 'fixture://missing',
-                             'submission': {'language': 'python313', 'source_code': 'print(42)'}})
+    result = executor.judge(versioned({'judge_job_id': 'missing-bundle', 'bundle_url': 'fixture://missing',
+                             'submission': {'language': 'python313', 'source_code': 'print(42)'}}))
     assert result.status == 'system_error' and '활성 테스트' in result.message
     assert 'PRIVATE_TOKEN' not in capsys.readouterr().out
+
+# The host interpreter/compiler only exercises verdict semantics here.
+# Exact catalog toolchains are exercised by the isolated staging harness.
+pytestmark = pytest.mark.usefixtures("host_runtime_for_verdict_semantics")

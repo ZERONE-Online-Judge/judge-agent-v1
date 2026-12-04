@@ -1,3 +1,4 @@
+from catalog_test_fixtures import versioned
 """Timeout evidence must justify a verdict without changing scoring order."""
 from collections import Counter
 from pathlib import Path
@@ -312,7 +313,7 @@ def test_single_case_retains_runner_timing_without_inventing_cpu_evidence(execut
         returncode=124, stdout="", stderr="", runtime_ms=50, wall_runtime_ms=3050, memory_kb=100,
         execution_timing=observed))
     result = executor._run_single_testcase(["fixture"], tmp_path,
-        {"problem": {"time_limit_ms": 1000}}, {"display_order": 1, "input_text": "", "output_text": ""},
+        versioned({"problem": {"time_limit_ms": 1000}}), {"display_order": 1, "input_text": "", "output_text": ""},
         None, "sha", None)
     assert result.result.status == "time_limit_exceeded"
     assert result.timing == observed
@@ -327,7 +328,7 @@ def test_program_exit_124_is_a_runtime_error_not_a_sandbox_timeout(executor, tmp
         args=["fixture"], returncode=124, stdout="", stderr="user exit status", runtime_ms=1500,
         wall_runtime_ms=1600, memory_kb=100, execution_timing=observed))
     result = executor._run_single_testcase(["fixture"], tmp_path,
-        {"problem": {"time_limit_ms": 1000}}, {"display_order": 1, "input_text": "", "output_text": ""},
+        versioned({"problem": {"time_limit_ms": 1000}}), {"display_order": 1, "input_text": "", "output_text": ""},
         None, "sha", None)
     assert result.result.status == "runtime_error"
     assert not executor._needs_timeout_confirmation(result)
@@ -346,7 +347,7 @@ def test_isolate_exit_without_metadata_is_not_success(executor, tmp_path, monkey
     assert completed.execution_error
     assert completed.execution_timing.timeout_origin == "unknown"
     monkeypatch.setattr(executor, "_run_command", lambda *args, **kwargs: completed)
-    result = executor._run_single_testcase(["fixture"], tmp_path, {},
+    result = executor._run_single_testcase(["fixture"], tmp_path, versioned({}),
         {"display_order": 1, "input_text": "", "output_text": ""}, None, "sha", None)
     assert result.result.status == "system_error"
     assert result.result.runtime_ms is None
@@ -378,7 +379,7 @@ def test_nonempty_untrustworthy_isolate_metadata_cannot_fabricate_a_verdict(
     assert completed.execution_error
     assert completed.execution_timing.timeout_origin == "unknown"
     monkeypatch.setattr(executor, "_run_command", lambda *args, **kwargs: completed)
-    result = executor._run_single_testcase(["fixture"], tmp_path, {},
+    result = executor._run_single_testcase(["fixture"], tmp_path, versioned({}),
         {"display_order": 1, "input_text": "", "output_text": ""}, None, "sha", None)
     assert result.result.status == "system_error"
     assert executor._needs_timeout_confirmation(result)
@@ -402,7 +403,7 @@ def test_real_oom_evidence_keeps_priority_over_cpu_timeout_evidence(
     assert completed.returncode == 137
     assert not getattr(completed, "execution_error", None)
     monkeypatch.setattr(executor, "_run_command", lambda *args, **kwargs: completed)
-    result = executor._run_single_testcase(["fixture"], tmp_path, {},
+    result = executor._run_single_testcase(["fixture"], tmp_path, versioned({}),
         {"display_order": 1, "input_text": "", "output_text": ""}, None, "sha", None)
     assert result.result.status == "memory_limit_exceeded"
     assert not executor._needs_timeout_confirmation(result)
@@ -428,7 +429,11 @@ def test_missing_compiler_measurement_is_not_a_participant_compile_error(tmp_pat
     executor = JudgeExecutor(tmp_path, sandbox_mode='isolate')
     completed = subprocess.CompletedProcess(['compiler'], 127, '', '')
     completed.execution_error = '채점 실행의 측정 정보가 없습니다.'
-    monkeypatch.setattr(executor, '_run_compiler', lambda *args: completed)
+    monkeypatch.setattr(executor, '_run_compiler', lambda *args, **kwargs: completed)
     result = executor._prepare_command(tmp_path, language, 'fixture')
     assert result.status == 'system_error'
     assert result.message == completed.execution_error
+
+# The host interpreter/compiler only exercises verdict semantics here.
+# Exact catalog toolchains are exercised by the isolated staging harness.
+pytestmark = pytest.mark.usefixtures("host_runtime_for_verdict_semantics")

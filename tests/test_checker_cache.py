@@ -19,7 +19,7 @@ def test_concurrent_checker_preparation_never_reads_a_partial_binary(tmp_path, m
     finish_compile = threading.Event()
     builds = []
 
-    def compile_checker(command, cwd):
+    def compile_checker(command, cwd, **kwargs):
         builds.append(cwd)
         binary = cwd / 'checker'
         binary.write_bytes(b'partial')
@@ -53,7 +53,7 @@ def test_concurrent_checker_preparation_never_reads_a_partial_binary(tmp_path, m
 def test_failed_checker_build_does_not_poison_a_retry(tmp_path, monkeypatch):
     executor = JudgeExecutor(tmp_path, sandbox_mode='local')
     calls = []
-    def compile_checker(command, cwd):
+    def compile_checker(command, cwd, **kwargs):
         calls.append(cwd)
         (cwd / 'checker').write_bytes(b'incomplete' if len(calls) == 1 else b'complete')
         (cwd / 'checker').chmod(0o755)
@@ -70,7 +70,7 @@ def test_failed_checker_build_does_not_poison_a_retry(tmp_path, monkeypatch):
 def test_checker_cache_hit_is_executable_and_does_not_recompile(tmp_path, monkeypatch):
     executor = JudgeExecutor(tmp_path, sandbox_mode='local')
     calls = []
-    def compile_checker(command, cwd):
+    def compile_checker(command, cwd, **kwargs):
         calls.append(cwd)
         (cwd / 'checker').write_bytes(b'complete')
         (cwd / 'checker').chmod(0o755)

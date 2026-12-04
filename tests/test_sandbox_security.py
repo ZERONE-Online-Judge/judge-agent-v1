@@ -11,7 +11,7 @@ def test_compiler_failure_never_falls_back_to_host(tmp_path, monkeypatch):
     executor = JudgeExecutor(tmp_path, sandbox_mode="isolate")
     calls = []
 
-    def failed_isolate(*args):
+    def failed_isolate(*args, **kwargs):
         calls.append(args)
         return subprocess.CompletedProcess(args[0], 127, "", "isolate unavailable")
 

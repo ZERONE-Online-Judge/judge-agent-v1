@@ -1,3 +1,4 @@
+from catalog_test_fixtures import versioned
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,23 +49,23 @@ def test_ioi_checker_fault_is_not_a_scored_wrong_answer(tmp_path, monkeypatch, r
         assert result.failed_testcase_order == 1 and f'exit {returncode}' in result.message
 
 
-def test_icpc_checker_fault_behavior_is_unchanged(tmp_path, monkeypatch):
+def test_icpc_checker_fail_is_not_a_participant_error(tmp_path, monkeypatch):
     executor = JudgeExecutor(tmp_path, sandbox_mode='local')
     monkeypatch.setattr(executor, '_run_command', lambda *a, **kw:
         SimpleNamespace(returncode=3, stdout='', stderr='fixture checker result'))
     result = executor._run_checker(PreparedChecker(['checker'], tmp_path), tmp_path, 1, '', '', '', 'test 1')
-    assert result.status == 'wrong_answer'
+    assert result.status == 'system_error' and 'exit 3' in result.message
 
 
 def test_real_ioi_participant_keeps_later_points_and_does_not_capture_hidden_outputs(tmp_path):
     executor = JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1)
-    result = executor.judge({
+    result = executor.judge(versioned({
         'judge_job_id': 'ioi-independent-groups', 'scoring_mode': 'ioi', 'collect_all_results': True,
         'problem': {'time_limit_ms': 100, 'memory_limit_mb': 128},
         'submission': {'submission_kind': 'participant', 'language': 'python313',
                        'source_code': 'n=int(input());print("wrong" if n == 1 else "ok")'},
         'testcases': [{'display_order': i, 'input_text': str(i), 'output_text': 'ok\n',
-                       'input_storage_key': 'in', 'output_storage_key': 'out'} for i in range(1, 4)]})
+                       'input_storage_key': 'in', 'output_storage_key': 'out'} for i in range(1, 4)]}))
     assert result.status == 'wrong_answer'
     assert [row['final_status'] for row in result.testcase_results] == ['wrong_answer', 'accepted', 'accepted']
     assert all('output_base64' not in row for row in result.testcase_results)
@@ -81,12 +82,12 @@ def test_real_ioi_checker_failure_is_evidence_of_a_judge_error_not_zero_points(t
     import sys
     checker = PreparedChecker([sys.executable, str(script)], directory)
     monkeypatch.setattr(executor, '_prepare_checker', lambda *_: checker)
-    result = executor.judge({
+    result = executor.judge(versioned({
         'judge_job_id': 'ioi-checker-fault', 'scoring_mode': 'ioi', 'collect_all_results': True,
         'problem': {'time_limit_ms': 100, 'memory_limit_mb': 128},
         'submission': {'submission_kind': 'participant', 'language': 'python313', 'source_code': 'print("ok")'},
         'testcases': [{'display_order': i, 'input_text': str(i), 'output_text': 'ok\n',
-                       'input_storage_key': 'in', 'output_storage_key': 'out'} for i in range(1, 3)]})
+                       'input_storage_key': 'in', 'output_storage_key': 'out'} for i in range(1, 3)]}))
     assert result.status == 'system_error'
     assert [row['final_status'] for row in result.testcase_results] == ['system_error', 'accepted']
 
@@ -109,3 +110,7 @@ def test_ioi_judge_error_after_a_wrong_answer_preserves_error_for_retry(tmp_path
     assert result.status == expected and result.failed_testcase_order == failed
     assert result.message == outcomes[failed - 1][1]
     assert len(result.testcase_results) == 3
+
+# The host interpreter/compiler only exercises verdict semantics here.
+# Exact catalog toolchains are exercised by the isolated staging harness.
+pytestmark = pytest.mark.usefixtures("host_runtime_for_verdict_semantics")

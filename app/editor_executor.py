@@ -12,6 +12,7 @@ from uuid import uuid4
 from .editor_protocol import PROTOCOL, MAX_WIRE_BYTES, unpack, validate_result
 from .object_urls import resolve_object_url
 from .settings import settings
+from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, assert_assignment_profile, bundle_profile
 from .cpu_pool import production_pool
 
 
@@ -28,14 +29,19 @@ class EditorExecutor:
                     self.images[kind] = identifier
             except (OSError, subprocess.SubprocessError):
                 pass
-        self.capabilities = [PROTOCOL] if set(self.images) == {"runtime", "renderer"} else []
+        verified_images = set(self.images) == {"runtime", "renderer"}
+        for identifier in self.images.values():
+            for label, expected in [("zoj.catalog_id", CATALOG_ID), ("zoj.catalog_digest", CATALOG_DIGEST)]:
+                check = subprocess.run(["docker", "image", "inspect", identifier, "--format", '{{ index .Config.Labels "' + label + '" }}'], capture_output=True, text=True, timeout=10)
+                verified_images = verified_images and check.returncode == 0 and check.stdout.strip() == expected
+        self.capabilities = [PROTOCOL] if verified_images else []
         if self.capabilities:
             check = subprocess.run(["docker", "image", "inspect", self.images["runtime"], "--format", '{{ index .Config.Labels "zoj.icpc_languages" }}'], capture_output=True, text=True, timeout=10)
-            if check.returncode == 0 and check.stdout.strip() == "v1":
+            if check.returncode == 0 and check.stdout.strip() in {"v1", "v2"}:
                 self.capabilities.append("editor-icpc-languages-v1")
         if self.capabilities:
             check = subprocess.run(["docker", "image", "inspect", self.images["runtime"], "--format", '{{ index .Config.Labels "zoj.runtime_policy" }}'], capture_output=True, text=True, timeout=10)
-            if check.returncode == 0 and check.stdout.strip() == "v1":
+            if check.returncode == 0 and check.stdout.strip() in {"v1", "v2"}:
                 self.capabilities.append("editor-zoj-runtime-v1")
         self.revision = hashlib.sha256(json.dumps(self.images, sort_keys=True).encode()).hexdigest() if self.capabilities else None
 
@@ -47,6 +53,9 @@ class EditorExecutor:
         return self._execute(job, cancelled)
 
     def _execute(self, job, cancelled, cpu=None):
+        assert_assignment_profile(job)
+        if job["runtime_profile_id"] != bundle_profile("editor-" + job["runtime"] + "-v2")["runtime_profile_id"]:
+            raise RuntimeError("runtime_profile_mismatch")
         if not self.capabilities:
             raise RuntimeError("Editor 실행 이미지가 준비되지 않았습니다.")
         target = resolve_object_url(job["input_url"], settings.internal_api_base_url, os.getenv("JUDGE_OBJECT_URL_ORIGINS", ""))
@@ -55,6 +64,8 @@ class EditorExecutor:
         if len(archive) > MAX_WIRE_BYTES or hashlib.sha256(archive).hexdigest() != job["input_sha256"]:
             raise RuntimeError("Editor 실행 자료의 무결성 검사가 실패했습니다.")
         payload = unpack(archive)
+        if any(payload[field] != job[field] for field in ("catalog_id", "catalog_digest", "runtime_profile_id")):
+            raise RuntimeError("runtime_profile_mismatch")
         if payload["runtime"] != job["runtime"]:
             raise RuntimeError("Editor 실행 환경이 일치하지 않습니다.")
         config = payload["config"]
@@ -74,7 +85,7 @@ class EditorExecutor:
             args.insert(2, f"--cpuset-cpus={cpu}")
         proc = None
         try:
-            (folder / "input.json").write_text(json.dumps({"config": config, "files": payload["files"]}))
+            (folder / "input.json").write_text(json.dumps({"config": config, "files": payload["files"], **{key: payload[key] for key in ("catalog_id", "catalog_digest", "runtime_profile_id")}}))
             with (folder / "input.json").open("rb") as inp, (folder / "result.json").open("wb") as out, (folder / "error.txt").open("wb") as err:
                 proc = subprocess.Popen(args, stdin=inp, stdout=out, stderr=err)
                 deadline = time.monotonic() + config["wall_seconds"] + 15

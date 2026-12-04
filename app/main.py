@@ -177,6 +177,7 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
 def main() -> None:
     import hashlib
     from app.runtime_policy import runtime_fingerprint
+    from app.judge_catalog import PROFILES, INTERNAL_PROFILE_IDS
     faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
     cleanup_isolate_boxes()
     cleanup_editor_containers(settings.node_name)
@@ -187,7 +188,9 @@ def main() -> None:
     while True:
         try:
             node_id = client.register_node([*editor_executor.capabilities, FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, "judge-icpc-languages-v1", "judge-zoj-runtime-v1"],
-                                           execution_revision)
+                                           execution_revision,
+                                           [*(p["profile_id"] for p in PROFILES.values()),
+                                            *(INTERNAL_PROFILE_IDS if editor_executor.capabilities else [])])
             break
         except RuntimeError as error:
             print(f"[judge-agent] register failed: {error}")

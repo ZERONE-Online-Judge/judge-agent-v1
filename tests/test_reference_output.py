@@ -1,3 +1,4 @@
+from catalog_test_fixtures import versioned
 import base64
 import copy
 import subprocess
@@ -19,7 +20,7 @@ def test_reference_preserves_large_binary_output_and_skips_only_answer_compariso
     executor = JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1)
     monkeypatch.setattr(executor, '_prepare_checker', lambda *_: pytest.fail('Reference production must not compile the checker'))
     size = 400_000
-    result = executor.judge(job(f'import sys;sys.stdout.buffer.write(bytes([0,255,13,10])*{size})'))
+    result = executor.judge(versioned(job(f'import sys;sys.stdout.buffer.write(bytes([0,255,13,10])*{size})')))
     assert result.status == 'accepted'
     case = result.testcase_results[0]
     assert base64.b64decode(case['output_base64']) == bytes([0,255,13,10])*size
@@ -27,14 +28,14 @@ def test_reference_preserves_large_binary_output_and_skips_only_answer_compariso
     monkeypatch.setattr(executor, '_prepare_checker', lambda *_: None)
     ordinary = job()
     ordinary['reference_output'] = False
-    assert executor.judge(ordinary).status == 'wrong_answer'
+    assert executor.judge(versioned(ordinary)).status == 'wrong_answer'
 
 
 @pytest.mark.parametrize('source,status', [('raise RuntimeError("bad")','runtime_error'), ('while True: pass','time_limit_exceeded')])
 def test_reference_cannot_turn_failures_into_answers(tmp_path, source, status):
     request = job(source)
     request['problem']['time_limit_ms'] = 100
-    result = JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1).judge(request)
+    result = JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1).judge(versioned(request))
     assert result.status == status and result.testcase_results[0]['final_status'] == status
 
 
@@ -43,7 +44,7 @@ def test_reference_flag_never_bypasses_checker_for_other_job_kinds(tmp_path, kin
     request = job()
     request['submission']['submission_kind'] = kind
     assert not reference_output(request)
-    assert JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1).judge(request).status == 'wrong_answer'
+    assert JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1).judge(versioned(request)).status == 'wrong_answer'
 
 
 @pytest.mark.parametrize('language', ['c99','cpp17','python313','pypy3','java8','kotlin'])
@@ -68,3 +69,7 @@ def test_reference_and_verification_use_identical_native_resource_limits(tmp_pat
     assert limits[0] == limits[1]
     if override:
         assert limits[0] == (4.321, 765)
+
+# The host interpreter/compiler only exercises verdict semantics here.
+# Exact catalog toolchains are exercised by the isolated staging harness.
+pytestmark = pytest.mark.usefixtures("host_runtime_for_verdict_semantics")

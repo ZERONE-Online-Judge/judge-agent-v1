@@ -9,13 +9,18 @@ import pytest
 from app.editor_protocol import FORMAT, pack
 from app.editor_executor import EditorExecutor
 from app import editor_executor
+from app.judge_catalog import bundle_profile, CATALOG_ID, CATALOG_DIGEST, runtime_profile_id, TOOLS
+from app.runtime_policy import compilation_plan, execution_environment, with_runtime_limits
 
 
 def wire(files, command, **extra):
     config={'command':command,'cpu_ms':1000,'memory_mb':128,'output_bytes':1048576,'wall_seconds':8,
             'output_file':'stdout','compile_language':None,'export_files':[], **extra}
+    if config.get('compile_language'):
+        config['language_profile_id']=runtime_profile_id(config['compile_language'])
+        config.setdefault('environment',execution_environment(config['compile_language'],'/work/run'))
     files={'.input':b'', **files}
-    return {'format':FORMAT,'operation_id':uuid4().hex,'job_kind':'verify','runtime':'runtime','config':config,
+    return {**bundle_profile(), 'format':FORMAT,'operation_id':uuid4().hex,'job_kind':'verify','runtime':'runtime','config':config,
             'files':{name:{'base64':base64.b64encode(value[0] if isinstance(value,tuple) else value).decode(),
                           'executable':value[1] if isinstance(value,tuple) else False} for name,value in files.items()}}
 
@@ -25,13 +30,13 @@ def native(tmp_path,monkeypatch):
     if os.environ.get('RUN_EDITOR_EXECUTOR_TESTS')!='1':
         pytest.skip('Actual Editor Docker runtime images required')
     monkeypatch.setattr(editor_executor,'settings',SimpleNamespace(work_root=tmp_path/'work',internal_api_base_url='http://localhost/api',object_read_timeout_seconds=10,
-                         editor_runtime_image=os.getenv('JUDGE_EDITOR_RUNTIME_IMAGE','zoj-editor-runtime:agent-v1'),
-                         editor_renderer_image=os.getenv('JUDGE_EDITOR_RENDERER_IMAGE','zoj-editor-renderer:agent-v1')))
+                         editor_runtime_image=os.getenv('JUDGE_EDITOR_RUNTIME_IMAGE','zoj-editor-runtime:catalog-'+CATALOG_DIGEST[:24]),
+                         editor_renderer_image=os.getenv('JUDGE_EDITOR_RENDERER_IMAGE','zoj-editor-renderer:catalog-'+CATALOG_DIGEST[:24])))
     executor=EditorExecutor()
     assert executor.capabilities, 'Build both Editor execution images'
     def run(value,cancelled=lambda:False):
         archive=pack(value);path=tmp_path/(uuid4().hex+'.zip');path.write_bytes(archive)
-        return executor.execute({'input_url':path.as_uri(),'input_sha256':hashlib.sha256(archive).hexdigest(),'runtime':value['runtime']},cancelled)
+        return executor.execute({**bundle_profile('editor-'+value['runtime']+'-v2'), 'input_url':path.as_uri(),'input_sha256':hashlib.sha256(archive).hexdigest(),'runtime':value['runtime']},cancelled)
     return run
 
 
@@ -70,11 +75,11 @@ try: socket.create_connection(('1.1.1.1',443),timeout=.1); raise AssertionError(
 except OSError: pass
 print('SAFE')
 '''
-    result=native(wire({'safe.py':attack},['python3','safe.py']))
+    result=native(wire({'safe.py':attack},[TOOLS['python311'],'safe.py']))
     assert result['exit_code']==0 and base64.b64decode(result['output_base64'])==b'SAFE\n'
-    result=native(wire({'loop.py':b'while True: pass'},['python3','loop.py'],cpu_ms=250))
+    result=native(wire({'loop.py':b'while True: pass'},[TOOLS['python311'],'loop.py'],cpu_ms=250))
     assert result['status']=='time-limit' and result['cpu_ms']>=240
-    result=native(wire({'memory.py':b'a=[]\nwhile True: a.append(bytearray(1024*1024))\n'},['python3','memory.py'],memory_mb=32))
+    result=native(wire({'memory.py':b'a=[]\nwhile True: a.append(bytearray(1024*1024))\n'},[TOOLS['python311'],'memory.py'],memory_mb=32))
     assert result['status']=='memory-limit'
 
 
@@ -99,7 +104,7 @@ while remaining:
         break
 """.encode()
     output_file = "answer.out" if stream == "answer.out" else "stdout"
-    result = native(wire({"run.py": code}, ["python3", "run.py"], output_bytes=limit, output_file=output_file))
+    result = native(wire({"run.py": code}, [TOOLS["python311"], "run.py"], output_bytes=limit, output_file=output_file))
     assert result["status"] == expected
     assert result["exit_code"] == 0
     assert base64.b64decode(result["output_base64"]) == (b"" if stream == "stderr" else b"x" * limit)
@@ -108,14 +113,14 @@ while remaining:
 def test_native_interactive_execution_keeps_actor_separate(native):
     value=wire({'solution/sum.py':b'x=int(input());print(x*2,flush=True)\n',
                 'interactor/actor.py':b'import sys\nx=int(open(sys.argv[1]).read());print(x,flush=True);assert int(input())==2*x\n',
-                'interactor/input':b'21\n','interactor/answer':b'42\n'},['python3','sum.py'],interactive=True,interactor_command=['python3','actor.py','input','transcript','answer'])
+                'interactor/input':b'21\n','interactor/answer':b'42\n'},[TOOLS['python311'],'sum.py'],interactive=True,interactor_command=[TOOLS['python311'],'actor.py','input','transcript','answer'])
     result=native(value);assert result['status']=='ok' and result['exit_code']==0 and result['interactor_exit_code']==0
 
 
 def test_native_pdf_export_is_bounded_and_offline(native):
     value=wire({'statement.tex':b'\\documentclass{article}\n\\begin{document}Hello $a+b$\\end{document}'},
                ['xelatex','-no-shell-escape','-halt-on-error','-interaction=nonstopmode','statement.tex'],cpu_ms=60000,memory_mb=1024,wall_seconds=90,export_files=['statement.pdf'])
-    value['runtime']='renderer';value['job_kind']='render'
+    value['runtime']='renderer';value['job_kind']='render';value.update(bundle_profile('editor-renderer-v2'))
     result=native(value)
     assert result['status']=='ok' and result['exit_code']==0
     assert base64.b64decode(result['artifacts']['statement.pdf']).startswith(b'%PDF-')
@@ -123,12 +128,16 @@ def test_native_pdf_export_is_bounded_and_offline(native):
 
 def test_cancelled_native_task_leaves_no_work_files(native):
     with pytest.raises(RuntimeError,match='취소'):
-        native(wire({'loop.py':b'while True:pass'},['python3','loop.py']),lambda:True)
+        native(wire({'loop.py':b'while True:pass'},[TOOLS['python311'],'loop.py']),lambda:True)
     assert not list(editor_executor.settings.work_root.iterdir())
 
 
 def test_editor_inputs_use_the_configured_private_object_proxy(monkeypatch):
-    monkeypatch.setattr(editor_executor.subprocess,'run',lambda *a,**kw:SimpleNamespace(returncode=0,stdout='sha256:'+'a'*64))
+    def inspect_image(args, **kw):
+        query=args[-1]
+        value=CATALOG_ID if 'zoj.catalog_id' in query else CATALOG_DIGEST if 'zoj.catalog_digest' in query else 'v2' if 'index' in query else 'sha256:'+'a'*64
+        return SimpleNamespace(returncode=0,stdout=value)
+    monkeypatch.setattr(editor_executor.subprocess,'run',inspect_image)
     monkeypatch.setenv('JUDGE_OBJECT_URL_ORIGINS','https://zoj.kr')
     monkeypatch.setattr(editor_executor,'settings',SimpleNamespace(internal_api_base_url='https://10.10.10.110:6443/api',object_read_timeout_seconds=10,editor_runtime_image='runtime',editor_renderer_image='renderer'))
     def read(target,timeout):
@@ -136,7 +145,7 @@ def test_editor_inputs_use_the_configured_private_object_proxy(monkeypatch):
         raise RuntimeError('private proxy checked')
     monkeypatch.setattr(editor_executor,'urlopen',read)
     with pytest.raises(RuntimeError,match='private proxy checked'):
-        EditorExecutor().execute({'input_url':'https://zoj.kr/minio/private/test?signature=unchanged'})
+        EditorExecutor().execute({**bundle_profile(), 'runtime':'runtime','input_url':'https://zoj.kr/minio/private/test?signature=unchanged'})
 
 
 def test_startup_cleanup_removes_only_own_labelled_editor_runs(monkeypatch):
@@ -154,20 +163,19 @@ def test_startup_cleanup_removes_only_own_labelled_editor_runs(monkeypatch):
 def test_native_icpc_compiler_artifact_and_execution(native,language):
     if language=='pypy3':
         name='sum.py';code=b'a,b=map(int,input().split());print(a+b)\n'
-        compiler=['pypy3','-m','py_compile',name]
     else:
         name='Main.kt';code=b'fun main(){val(a,b)=readln().split(" ").map{it.toLong()};println(a+b)}'
-        compiler=['kotlinc','-J-Xmx512m','-J-XX:ActiveProcessorCount=1',name,'-include-runtime','-d','program.jar']
-    compiled=native(wire({name:code},compiler,compile_language=language,cpu_ms=30000,memory_mb=2048,wall_seconds=60,output_bytes=64*1024*1024))
+
+    plan=compilation_plan(language,Path('.'),source_name=name)
+    compiled=native(wire({name:code},plan.compile,compile_language=language,cpu_ms=120000,memory_mb=2048,wall_seconds=180,output_bytes=64*1024*1024))
     assert compiled['status']=='ok' and compiled['exit_code']==0,compiled
     files={name:code,'.input':b'40 2\n'}
     if language=='kotlin':
         assert set(compiled['artifacts'])=={'program.jar'}
         files['program.jar']=base64.b64decode(compiled['artifacts']['program.jar'])
-        from app.runtime_policy import with_runtime_limits
-        command=with_runtime_limits(['java','-jar','program.jar'],256)
+        command=with_runtime_limits(plan.run,256)
     else:
-        command=['pypy3',name]
+        command=plan.run
     result=native(wire(files,command,memory_mb=256,cpu_ms=2000))
     assert result['status']=='ok' and result['exit_code']==0,result
     assert base64.b64decode(result['output_base64'])==b'42\n'

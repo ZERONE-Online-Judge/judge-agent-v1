@@ -24,7 +24,9 @@ from collections.abc import Callable
 
 from app.settings import DEFAULT_OUTPUT_LIMIT_BYTES, settings
 from app.cpu_pool import production_pool
-from app.runtime_policy import JAVA, JAVAC, PYTHON, jvm_heap_mb, with_runtime_limits
+from app.runtime_policy import (JAVA, JAVAC, PYTHON, jvm_heap_mb, with_runtime_limits,
+    compilation_plan, prepare_compiler_files, execution_environment, compiler_artifact_allowed, python_bytecode_ready, compiler_workspace)
+from app.judge_catalog import CATALOG_DIGEST, TIME, MEMORY, assert_assignment_profile, profile_for_language, runtime_profile_id
 from app.object_urls import resolve_object_url
 
 
@@ -46,20 +48,8 @@ def reference_output(job):
             and len(job.get("testcases", [])) == 1)
 
 
-_LANGUAGE_TIME_LIMIT_ADJUSTMENTS: dict[str, tuple[float, int]] = {
-    "java8": (2.0, 1000),
-    "python313": (3.0, 2000),
-    "python311": (3.0, 2000),
-    "pypy3": (3.0, 2000),
-    "kotlin": (2.0, 1000),
-}
-_LANGUAGE_MEMORY_LIMIT_ADJUSTMENTS: dict[str, tuple[float, int]] = {
-    "java8": (2.0, 16),
-    "python313": (2.0, 32),
-    "python311": (2.0, 32),
-    "pypy3": (2.0, 128),
-    "kotlin": (2.0, 16),
-}
+_LANGUAGE_TIME_LIMIT_ADJUSTMENTS = TIME
+_LANGUAGE_MEMORY_LIMIT_ADJUSTMENTS = MEMORY
 
 
 @dataclass(frozen=True)
@@ -77,6 +67,7 @@ class PreparedChecker:
     command: list[str]
     cwd: Path
     cached_binary: Path | None = None
+    language: str = "cpp17"
 
 
 @dataclass(frozen=True)
@@ -124,6 +115,10 @@ class JudgeExecutor:
         self.checker_cache_root.mkdir(parents=True, exist_ok=True)
 
     def judge(self, job: dict, progress: ProgressCallback | None = None, case_progress=None) -> ExecutionResult:
+        try:
+            assert_assignment_profile(job)
+        except (ValueError, KeyError, TypeError):
+            return ExecutionResult("system_error", "runtime_profile_mismatch")
         submission = job["submission"]
         language = submission["language"]
         source_code = submission["source_code"]
@@ -207,87 +202,36 @@ class JudgeExecutor:
             return
 
     def _prepare_command(self, job_dir: Path, language: str, source_code: str) -> list[str] | ExecutionResult:
-        if language in {"python311", "python313", "pypy3"}:
-            interpreter = ("/usr/local/bin/pypy3" if language == "pypy3" else
-                           PYTHON if language == "python311" else "/usr/local/bin/python3.13")
-            if self.sandbox_mode == "local" and not Path(interpreter).exists() and language == "python313":
-                interpreter = "/usr/bin/python3"
-            return self._compile(job_dir, "main.py", source_code,
-                [interpreter, "-m", "py_compile", "main.py"],
-                [interpreter, str(job_dir / "main.py")])
-        if language == "kotlin":
-            return self._compile(job_dir, "Main.kt", source_code,
-                ["/usr/local/bin/kotlinc", "-J-Xmx512m", "-J-XX:ActiveProcessorCount=1",
-                 "Main.kt", "-include-runtime", "-d", "program.jar"],
-                [JAVA, "-jar", str(job_dir / "program.jar")])
-        if language == "cpp17":
-            return self._compile(
-                job_dir,
-                "main.cpp",
-                source_code,
-                ["/usr/bin/g++", "-B/usr/bin", "-std=c++17", "-O2", "main.cpp", "-o", "main"],
-                [str(job_dir / "main")]
-            )
-        if language == "c99":
-            return self._compile(
-                job_dir,
-                "main.c",
-                source_code,
-                ["/usr/bin/gcc", "-B/usr/bin", "-std=c99", "-O2", "main.c", "-o", "main"],
-                [str(job_dir / "main")]
-            )
-        if language == "java8":
-            return self._prepare_java(job_dir, source_code)
-        return ExecutionResult(
-            status="system_error",
-            message=f"unsupported language: {language}",
-        )
+        try:
+            plan = compilation_plan(language, job_dir, output_name="main")
+        except ValueError:
+            return ExecutionResult("system_error", "unsupported_runtime_profile")
+        plan.source.write_text(source_code, encoding="utf-8")
+        prepare_compiler_files(plan)
+        if plan.compile:
+            with compiler_workspace(plan):
+                compiled = self._run_compiler(plan.compile, job_dir, environment=plan.environment,
+                                              timeout_seconds=plan.timeout_seconds)
+            if getattr(compiled, "execution_error", None):
+                return ExecutionResult("system_error", compiled.execution_error)
+            if compiled.returncode != 0 or not python_bytecode_ready(language, job_dir, plan.source.name):
+                return ExecutionResult("compile_error", self._compiler_message(compiled) or "Python bytecode was not produced")
+        return plan.run
 
-    def _compile(self, job_dir: Path, filename: str, source_code: str, compile_command: list[str], run_command: list[str]) -> list[str] | ExecutionResult:
-        (job_dir / filename).write_text(source_code, encoding="utf-8")
-        compiled = self._run_compiler(compile_command, job_dir)
+    @staticmethod
+    def _compiler_message(completed):
+        streams = [str(value).strip() for value in (completed.stderr, completed.stdout) if value and str(value).strip()]
+        limit = 4000 if len(streams) == 1 else 1999
+        return "\n".join(value[-limit:] for value in streams)
 
-        if getattr(compiled, "execution_error", None):
-            return ExecutionResult("system_error", compiled.execution_error)
-        if compiled.returncode != 0:
-            return ExecutionResult(
-                status="compile_error",
-                message=compiled.stderr[-4000:] or compiled.stdout[-4000:],
-            )
-        return run_command
-
-    def _prepare_java(self, job_dir: Path, source_code: str) -> list[str] | ExecutionResult:
-        (job_dir / "Main.java").write_text(source_code, encoding="utf-8")
-        compiled = self._run_compiler(
-            [
-                JAVAC,
-                "-encoding", "UTF-8",
-                "-J-Xmx256m",
-                "-J-XX:ActiveProcessorCount=1",
-                "-J-XX:+UseSerialGC",
-                "--release",
-                "8",
-                "Main.java",
-            ],
-            job_dir,
-        )
-        if getattr(compiled, "execution_error", None):
-            return ExecutionResult("system_error", compiled.execution_error)
-        if compiled.returncode != 0:
-            return ExecutionResult(
-                status="compile_error",
-                message=compiled.stderr[-4000:] or compiled.stdout[-4000:],
-            )
-        return [JAVA, "-cp", str(job_dir), "Main"]
-
-    def _run_compiler(self, command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    def _run_compiler(self, command: list[str], cwd: Path, *, environment=None, timeout_seconds=120) -> subprocess.CompletedProcess[str]:
         # Compiler input is untrusted too (e.g. absolute #include / .incbin).
         # Only this compilation directory is writable inside the sandbox.
         original_mode = stat.S_IMODE(cwd.stat().st_mode)
         if self.sandbox_mode == "isolate":
             cwd.chmod(original_mode | 0o777)
         try:
-            return self._run_command(command, cwd, timeout_seconds=60 if Path(command[0]).name == "kotlinc" else 20)
+            return self._run_command(command, cwd, timeout_seconds=timeout_seconds, memory_limit_mb=2048, environment=environment)
         finally:
             cwd.chmod(original_mode)
 
@@ -298,6 +242,7 @@ class JudgeExecutor:
             timeout_seconds=self._problem_time_limit_seconds(job),
             stdin="",
             memory_limit_mb=self._problem_memory_limit_mb(job),
+            environment=execution_environment(job["submission"]["language"], job_dir),
         )
         if getattr(completed, "execution_error", None):
             return self._execution_result("system_error", completed.execution_error, completed=completed)
@@ -552,9 +497,16 @@ class JudgeExecutor:
             case_command = command
             if self.sandbox_mode == "isolate":
                 # Do not expose sibling cases or checker answer files to submissions.
-                for artifact in job_dir.iterdir():
-                    if artifact.is_file() and not artifact.is_symlink():
-                        shutil.copy2(artifact, case_dir / artifact.name)
+                for artifact in job_dir.rglob("*"):
+                    relative = artifact.relative_to(job_dir)
+                    if relative.parts[0] in {"cases", "checker"} or any(part.startswith(".") for part in relative.parts):
+                        continue
+                    if artifact.is_symlink():
+                        raise ValueError("Compiler artifacts must not contain symbolic links")
+                    if artifact.is_file():
+                        target = case_dir / relative
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(artifact, target)
                 prefix = str(job_dir) + "/"
                 case_command = [str(case_dir) if part == str(job_dir)
                                 else str(case_dir / part[len(prefix):]) if part.startswith(prefix)
@@ -574,6 +526,7 @@ class JudgeExecutor:
                 sandbox_container_id=sandbox_container_id,
                 sandbox_mount_root=case_dir if self.sandbox_mode == "isolate" else None,
                 memory_limit_mb=self._testcase_memory_limit_mb(job, testcase),
+                environment=execution_environment(job["submission"]["language"], case_dir),
             )
             print(
                 f"[judge-agent] job={job_id} testcase={order} stage=run:done "
@@ -660,65 +613,54 @@ class JudgeExecutor:
         checker_files = [item for item in package_files if item.get("role") == "checker"]
         if not checker_files:
             return None
-        checker_file = checker_files[-1]
+        item = checker_files[-1]
+        language = item.get("source_language")
+        try:
+            profile = profile_for_language(language)
+            if item.get("runtime_profile_id") != runtime_profile_id(language):
+                raise ValueError("checker_runtime_profile_mismatch")
+        except (ValueError, TypeError):
+            return ExecutionResult("system_error", "checker_runtime_profile_mismatch")
         checker_dir = job_dir / "checker"
         checker_dir.mkdir(parents=True, exist_ok=True)
-
-        # validator is only used in testcase/package verification stage.
-        # judge runtime uses checker only (no validator re-run here).
-        checker_storage_key = str(checker_file.get("storage_key") or "")
-        resource_storage_keys = sorted(
-            str(item.get("storage_key") or "")
-            for item in package_files
-            if item.get("role") == "package-resource"
-        )
-        if checker_storage_key:
-            fast_cache_key = self._checker_cache_key_from_storage(checker_storage_key, resource_storage_keys)
-            fast_binary = self.checker_cache_root / fast_cache_key / "checker"
-            if fast_binary.exists():
-                shutil.copy2(fast_binary, checker_dir / "checker")
-                return PreparedChecker([str(checker_dir / "checker")], checker_dir, cached_binary=fast_binary)
-
-        resources = [item for item in package_files if item.get("role") == "package-resource"]
-        resource_blobs: list[tuple[str, bytes]] = []
-        for resource in resources:
-            resource_name = Path(resource.get("original_filename") or resource["storage_key"]).name
-            resource_bytes = self._package_file_bytes(resource)
-            resource_blobs.append((resource_name, resource_bytes))
-            (checker_dir / resource_name).write_bytes(resource_bytes)
-
-        filename = Path(checker_file.get("original_filename") or checker_file["storage_key"]).name
-        checker_bytes = self._package_file_bytes(checker_file)
-        source_path = checker_dir / filename
-        source_path.write_bytes(checker_bytes)
-        suffix = source_path.suffix.lower()
-        if suffix == ".py":
-            return PreparedChecker(
-                [
-                    PYTHON if self.checker_sandbox_mode != "local" or Path(PYTHON).exists() else "/usr/bin/python3",
-                    str(source_path),
-                ],
-                checker_dir,
-            )
-        if suffix in {".cpp", ".cc", ".cxx"}:
-            cached = self._ensure_cached_checker_binary(filename, suffix, checker_bytes, resource_blobs)
+        resources = []
+        for resource in package_files:
+            if resource.get("role") == "package-resource":
+                name = Path(resource.get("original_filename") or resource["storage_key"]).name
+                value = self._package_file_bytes(resource)
+                resources.append((name, value))
+                (checker_dir/name).write_bytes(value)
+        filename = Path(item.get("original_filename") or profile["sourceName"]).name
+        content = self._package_file_bytes(item)
+        if profile["artifact"] == "executable":
+            cached = self._ensure_cached_checker_binary(filename, Path(filename).suffix, content, resources, language=language)
             if isinstance(cached, ExecutionResult):
                 return cached
-            shutil.copy2(cached, checker_dir / "checker")
-            return PreparedChecker([str(checker_dir / "checker")], checker_dir, cached_binary=cached)
-        if suffix == ".c":
-            cached = self._ensure_cached_checker_binary(filename, suffix, checker_bytes, resource_blobs)
-            if isinstance(cached, ExecutionResult):
-                return cached
-            shutil.copy2(cached, checker_dir / "checker")
-            return PreparedChecker([str(checker_dir / "checker")], checker_dir, cached_binary=cached)
-        return ExecutionResult(
-            status="system_error",
-            message=f"unsupported checker file: {filename}",
-        )
+            shutil.copy2(cached, checker_dir/"checker")
+            return PreparedChecker([str(checker_dir/"checker")], checker_dir, cached_binary=cached, language=language)
+        entrypoint = Path(filename).stem
+        if profile["artifact"] == "classes":
+            text = content.decode("utf-8-sig")
+            match = re.search(r"public\s+(?:final\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)", text)
+            name = match.group(1) if match else entrypoint
+            package = re.search(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", text, re.M)
+            filename = name + ".java"
+            entrypoint = (package.group(1) + "." if package else "") + name
+        plan = compilation_plan(language, checker_dir, source_name=filename, entrypoint=entrypoint)
+        plan.source.write_bytes(content)
+        prepare_compiler_files(plan)
+        if plan.compile:
+            compile_command = [*plan.compile, "-d", str(checker_dir)] if profile["artifact"] == "classes" else plan.compile
+            with compiler_workspace(plan):
+                compiled = self._run_compiler(compile_command, checker_dir, environment=plan.environment,
+                                              timeout_seconds=plan.timeout_seconds)
+            if compiled.returncode != 0 or getattr(compiled, "execution_error", None) or not python_bytecode_ready(language, checker_dir, plan.source.name):
+                return ExecutionResult("system_error", "checker compile failed: " + self._compiler_message(compiled))
+        return PreparedChecker(plan.run, checker_dir, language=language)
 
     def _checker_cache_key_from_storage(self, checker_storage_key: str, resource_storage_keys: list[str]) -> str:
         digest = hashlib.sha256()
+        digest.update(CATALOG_DIGEST.encode())
         digest.update(checker_storage_key.encode("utf-8"))
         for item in resource_storage_keys:
             digest.update(item.encode("utf-8"))
@@ -736,8 +678,12 @@ class JudgeExecutor:
         suffix: str,
         checker_bytes: bytes,
         resource_blobs: list[tuple[str, bytes]],
+        language: str | None = None,
     ) -> Path | ExecutionResult:
+        language = language or ("c11" if suffix == ".c" else "cpp17")
         digest = hashlib.sha256()
+        digest.update(CATALOG_DIGEST.encode())
+        digest.update(runtime_profile_id(language).encode())
         digest.update(filename.encode("utf-8"))
         digest.update(suffix.encode("utf-8"))
         digest.update(checker_bytes)
@@ -759,17 +705,14 @@ class JudgeExecutor:
                 (build_dir / filename).write_bytes(checker_bytes)
                 for resource_name, resource_bytes in resource_blobs:
                     (build_dir / resource_name).write_bytes(resource_bytes)
-                if suffix in {".cpp", ".cc", ".cxx"}:
-                    compile_cmd = ["/usr/bin/g++", "-B/usr/bin", "-std=c++17", "-O2", filename, "-o", "checker"]
-                elif suffix == ".c":
-                    compile_cmd = ["/usr/bin/gcc", "-B/usr/bin", "-std=c99", "-O2", filename, "-o", "checker"]
-                else:
-                    return ExecutionResult(status="system_error", message=f"unsupported checker file: {filename}")
-                compiled = self._run_compiler(compile_cmd, build_dir)
+                plan = compilation_plan(language, build_dir, source_name=filename, output_name="checker")
+                prepare_compiler_files(plan)
+                compiled = self._run_compiler(plan.compile, build_dir, environment=plan.environment,
+                                              timeout_seconds=plan.timeout_seconds)
                 if compiled.returncode != 0:
                     return ExecutionResult(
                         status="system_error",
-                        message="checker compile failed: " + (compiled.stderr or compiled.stdout)[-4000:],
+                        message="checker compile failed: " + self._compiler_message(compiled),
                     )
                 built = build_dir / "checker"
                 if not built.exists() or not stat.S_ISREG(built.lstat().st_mode):
@@ -805,13 +748,24 @@ class JudgeExecutor:
             checker.command + [str(input_path), str(actual_path), str(expected_path)],
             checker.cwd,
             timeout_seconds=10,
+            environment=execution_environment(checker.language, checker.cwd),
             sandbox_mode_override=self.checker_sandbox_mode,
             sandbox_container_id=sandbox_container_id,
         )
+        if getattr(completed, "execution_error", None):
+            return ExecutionResult(
+                status="system_error",
+                message=f"checker execution failed on testcase {order}: {completed.execution_error}",
+                failed_testcase_order=order,
+            )
         if completed.returncode == 0:
             return None
         detail = (completed.stderr or completed.stdout or f"checker rejected testcase {order}")[-4000:]
-        if strict_errors and completed.returncode not in {1, 2}:
+        # Testlib FAIL (3), unsupported points (7), signals, missing runtimes
+        # and sandbox timeouts describe the checker, not the submitted answer.
+        # Keep existing ICPC dirt/unexpected-EOF rejection semantics.
+        rejection_codes = {1, 2} if strict_errors else {1, 2, 4, 8}
+        if completed.returncode not in rejection_codes:
             guidance = " 부분 점수 Checker 대신 테스트·서브태스크의 고정 배점을 사용하세요." if completed.returncode == 7 else ""
             return ExecutionResult(
                 status="system_error",
@@ -985,6 +939,7 @@ class JudgeExecutor:
         sandbox_container_id: str | None = None,
         sandbox_mount_root: Path | None = None,
         memory_limit_mb: int | None = None,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         mode = sandbox_mode_override or self.sandbox_mode
         if mode == "isolate":
@@ -995,6 +950,7 @@ class JudgeExecutor:
                 stdin,
                 sandbox_mount_root or cwd,
                 memory_limit_mb or settings.sandbox_memory_mb,
+                environment=environment,
             )
         effective_command = command
         watchdog_timeout_seconds = timeout_seconds
@@ -1017,6 +973,7 @@ class JudgeExecutor:
                 stdin=stdin_file,
                 stdout=stdout_file,
                 stderr=stderr_file,
+                env={**os.environ, **environment} if environment is not None else None,
                 preexec_fn=self._local_resource_limits(
                     memory_limit_mb or settings.sandbox_memory_mb,
                 )
@@ -1062,11 +1019,12 @@ class JudgeExecutor:
         stdin: str,
         mount_root: Path,
         memory_limit_mb: int,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if self.cpu_pool:
             with self.cpu_pool.lease() as (box_id, _):
-                return self._run_isolate_box(command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb, box_id)
-        return self._run_isolate_box(command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb, self._next_isolate_box_id())
+                return self._run_isolate_box(command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb, box_id, environment=environment)
+        return self._run_isolate_box(command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb, self._next_isolate_box_id(), environment=environment)
 
     def _run_isolate_box(
         self,
@@ -1077,6 +1035,7 @@ class JudgeExecutor:
         mount_root: Path,
         memory_limit_mb: int,
         box_id: int,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cwd.mkdir(parents=True, exist_ok=True)
         mount_root.mkdir(parents=True, exist_ok=True)
@@ -1124,6 +1083,7 @@ class JudgeExecutor:
                 "--env=PATH=/usr/local/bin:/usr/bin:/bin",
                 "--env=LANG=C.UTF-8",
                 "--env=JAVA_TOOL_OPTIONS=",
+                *[f"--env={key}={value}" for key,value in (environment or {}).items()],
                 "--run",
                 "--",
                 *effective_command,
@@ -1311,8 +1271,13 @@ class JudgeExecutor:
 
         command = list(completed.args) if isinstance(completed.args, list) else []
         executable = Path(str(command[0])).name if command else ""
-        if executable in {"pypy3", "python3", "python3.11", "python3.13"}:
+        if executable in {"pypy3", "python3", "python3.11", "python3.13", "python3.14"}:
             return bool(re.search(r"(?m)^MemoryError(?::.*)?$", completed.stderr or "")) or "Fatal RPython error: out of memory" in (completed.stderr or "")
+        if executable in {"node", "Main"}:
+            text = (completed.stderr or "") + (completed.stdout or "")
+            markers = ("FATAL ERROR: Reached heap limit", "FATAL ERROR: Ineffective mark-compacts", "Out of memory.", "System.OutOfMemoryException")
+            if any(marker in text for marker in markers):
+                return True
         if executable != "java":
             return False
 
@@ -1340,7 +1305,10 @@ class JudgeExecutor:
             Path("/lib"),
             Path("/lib64"),
             Path("/usr"),
+            Path("/opt/zoj/toolchains"),
         ]
+        if executable in {"rustc", "go"}:
+            paths.append(Path("/etc/alternatives"))
         if executable in {"java", "javac"}:
             paths.extend(
                 [

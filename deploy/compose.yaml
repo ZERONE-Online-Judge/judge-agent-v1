@@ -36,12 +36,12 @@ services:
     restart: unless-stopped
 
   editor-runtime:
-    image: zoj-editor-runtime:agent-v1
+    image: zoj-editor-runtime:catalog-f9b6de58b8caffa279232ab5
     build:
       context: ../editor-runtime
     profiles: [editor-images]
   editor-renderer:
-    image: zoj-editor-renderer:agent-v1
+    image: zoj-editor-renderer:catalog-f9b6de58b8caffa279232ab5
     build:
       context: ../editor-runtime
       dockerfile: Renderer.Dockerfile

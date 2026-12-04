@@ -1,3 +1,4 @@
+from catalog_test_fixtures import versioned
 import base64
 from collections import Counter
 from pathlib import Path
@@ -53,12 +54,12 @@ def test_contest_jobs_keep_first_failure_semantics_even_with_an_untrusted_flag(t
 @pytest.mark.parametrize('kind', ['editor_verification', 'operator_test'])
 def test_real_stdout_bytes_are_retained_before_sandbox_cleanup(tmp_path, kind):
     executor = JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1)
-    result = executor.judge({
+    result = executor.judge(versioned({
         'judge_job_id': 'full-output', 'collect_all_results': True,
         'submission': {'submission_kind': kind, 'language': 'python313',
                        'source_code': 'import sys;sys.stdout.buffer.write(bytes([0,255,13,10]))'},
         'testcases': [{'display_order': index, 'input_text': '', 'output_text': '', 'input_storage_key': 'in', 'output_storage_key': 'out'} for index in [1, 2]],
-    })
+    }))
     assert len(result.testcase_results) == 2
     assert all(base64.b64decode(case['output_base64']) == bytes([0, 255, 13, 10]) for case in result.testcase_results)
     assert all(case['output_total_bytes'] == 4 and not case['output_truncated'] for case in result.testcase_results)
@@ -114,12 +115,12 @@ elif n == 3:
 else:
     print('ok')
 """
-    result = executor.judge({
+    result = executor.judge(versioned({
         'judge_job_id': 'operator-mixed-real', 'collect_all_results': True,
         'problem': {'time_limit_ms': 100, 'memory_limit_mb': 128},
         'submission': {'submission_kind': 'operator_test', 'language': 'python313', 'source_code': source},
         'testcases': [{'display_order': i+1, 'input_text': str(i), 'output_text': 'ok\n',
-                       'input_storage_key': 'in', 'output_storage_key': 'out'} for i in range(5)]})
+                       'input_storage_key': 'in', 'output_storage_key': 'out'} for i in range(5)]}))
     assert [case['final_status'] for case in result.testcase_results] == [
         'accepted','wrong_answer','runtime_error','time_limit_exceeded','accepted']
     assert result.status == 'wrong_answer' and result.failed_testcase_order == 2
@@ -136,13 +137,13 @@ def test_contest_and_editor_accept_the_same_large_output(tmp_path):
                                'source_code': f'import sys;sys.stdout.write("x"*{size})'},
                 'testcases': [{'display_order':1,'input_text':'','output_text':'x'*size,
                                'input_storage_key':'in','output_storage_key':'out'}]}
-    editor = executor.judge(job('editor_verification'))
+    editor = executor.judge(versioned(job('editor_verification')))
     assert editor.status == 'accepted'
     assert editor.testcase_results[0]['output_total_bytes'] == size
     assert editor.testcase_results[0]['output_truncated']
-    participant = executor.judge(job('participant'))
+    participant = executor.judge(versioned(job('participant')))
     assert participant.status == 'accepted'
-    verification = executor.judge(job('operator_test'))
+    verification = executor.judge(versioned(job('operator_test')))
     assert verification.status == 'accepted'
     assert verification.testcase_results[0]['output_total_bytes'] == size
     assert verification.testcase_results[0]['output_truncated']
@@ -153,7 +154,7 @@ def test_contest_and_editor_accept_the_same_large_output(tmp_path):
 def test_judge_roles_share_the_exact_output_boundary(tmp_path, kind, extra, expected):
     limit = 1024**2
     executor = JudgeExecutor(tmp_path, sandbox_mode="local", output_limit_bytes=limit)
-    result = executor.judge({
+    result = executor.judge(versioned({
         "judge_job_id": "output-boundary",
         "collect_all_results": True,
         "submission": {
@@ -168,8 +169,12 @@ def test_judge_roles_share_the_exact_output_boundary(tmp_path, kind, extra, expe
             "input_storage_key": "in",
             "output_storage_key": "out",
         }],
-    })
+    }))
     assert result.status == expected
     if kind != "participant":
         assert result.testcase_results[0]["output_total_bytes"] == limit + extra
         assert len(base64.b64decode(result.testcase_results[0]["output_base64"])) == 256 * 1024
+
+# The host interpreter/compiler only exercises verdict semantics here.
+# Exact catalog toolchains are exercised by the isolated staging harness.
+pytestmark = pytest.mark.usefixtures("host_runtime_for_verdict_semantics")
