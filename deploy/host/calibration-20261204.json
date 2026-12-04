@@ -1,0 +1,511 @@
+{
+  "selected_frequency_khz": 2000000,
+  "metric": "equal-weight six unchanged C++ kernels: mean(abs(log(current_ms/baseline_ms)))",
+  "summaries": [
+    {
+      "label": "2350",
+      "elapsed_seconds": 35.256502779999664,
+      "cases": [
+        {
+          "id": "simple-cpp17",
+          "language": "cpp17",
+          "profile": "simple",
+          "primary": true,
+          "samples_cpu_ms": [
+            974,
+            963,
+            978
+          ],
+          "mean_cpu_ms": 971.6666666666666,
+          "sample_sd_cpu_ms": 7.767453465154029,
+          "median_cpu_ms": 974,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 1198,
+          "ratio": 0.8110740122426265,
+          "difference_percent": -18.892598775737348,
+          "absolute_log_ratio": 0.20939596855891168
+        },
+        {
+          "id": "dependent-cpp17",
+          "language": "cpp17",
+          "profile": "dependent",
+          "primary": true,
+          "samples_cpu_ms": [
+            1142,
+            1143,
+            1145
+          ],
+          "mean_cpu_ms": 1143.3333333333333,
+          "sample_sd_cpu_ms": 1.5275252316519468,
+          "median_cpu_ms": 1143,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 1185.25,
+          "ratio": 0.9646347465372986,
+          "difference_percent": -3.5365253462701363,
+          "absolute_log_ratio": 0.03600575029035191
+        },
+        {
+          "id": "sequential-cpp17",
+          "language": "cpp17",
+          "profile": "sequential",
+          "primary": true,
+          "samples_cpu_ms": [
+            731,
+            726,
+            728
+          ],
+          "mean_cpu_ms": 728.3333333333334,
+          "sample_sd_cpu_ms": 2.516611478423583,
+          "median_cpu_ms": 728,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 805.75,
+          "ratio": 0.9039197435101872,
+          "difference_percent": -9.608025648981277,
+          "absolute_log_ratio": 0.10101470183396637
+        },
+        {
+          "id": "pointer-cpp17",
+          "language": "cpp17",
+          "profile": "pointer",
+          "primary": true,
+          "samples_cpu_ms": [
+            700,
+            722,
+            715
+          ],
+          "mean_cpu_ms": 712.3333333333334,
+          "sample_sd_cpu_ms": 11.239810200058244,
+          "median_cpu_ms": 715,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 780,
+          "ratio": 0.9132478632478633,
+          "difference_percent": -8.675213675213666,
+          "absolute_log_ratio": 0.0907479530325994
+        },
+        {
+          "id": "search-cpp17",
+          "language": "cpp17",
+          "profile": "search",
+          "primary": true,
+          "samples_cpu_ms": [
+            695,
+            697,
+            701
+          ],
+          "mean_cpu_ms": 697.6666666666666,
+          "sample_sd_cpu_ms": 3.0550504633038935,
+          "median_cpu_ms": 697,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 786.125,
+          "ratio": 0.8874754862988286,
+          "difference_percent": -11.252451370117145,
+          "absolute_log_ratio": 0.1193743790857775
+        },
+        {
+          "id": "branches-cpp17",
+          "language": "cpp17",
+          "profile": "branches",
+          "primary": true,
+          "samples_cpu_ms": [
+            869,
+            875,
+            877
+          ],
+          "mean_cpu_ms": 873.6666666666666,
+          "sample_sd_cpu_ms": 4.163331998932265,
+          "median_cpu_ms": 875,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 1193.125,
+          "ratio": 0.7322507420988301,
+          "difference_percent": -26.77492579011699,
+          "absolute_log_ratio": 0.31163227982471536
+        },
+        {
+          "id": "python313:dependent:5000000",
+          "language": "python313",
+          "profile": "dependent",
+          "primary": false,
+          "samples_cpu_ms": [
+            1429,
+            1511,
+            1546
+          ],
+          "mean_cpu_ms": 1495.3333333333333,
+          "sample_sd_cpu_ms": 60.052754585725154,
+          "median_cpu_ms": 1511,
+          "baseline_date": "2026-11-30",
+          "baseline_mean_cpu_ms": 1620.6666666666667,
+          "ratio": 0.9226655697243932,
+          "difference_percent": -7.733443027560682,
+          "absolute_log_ratio": 0.08048843979591513
+        },
+        {
+          "id": "java8:dependent:95000000",
+          "language": "java8",
+          "profile": "dependent",
+          "primary": false,
+          "samples_cpu_ms": [
+            763,
+            761,
+            768
+          ],
+          "mean_cpu_ms": 764.0,
+          "sample_sd_cpu_ms": 3.605551275463989,
+          "median_cpu_ms": 763,
+          "baseline_date": "2026-11-30",
+          "baseline_mean_cpu_ms": 805.6666666666666,
+          "ratio": 0.9482829954489036,
+          "difference_percent": -5.17170045510964,
+          "absolute_log_ratio": 0.05310230286885283
+        }
+      ],
+      "primary_mean_absolute_log_ratio": 0.14469517210438704,
+      "primary_mean_absolute_percent_error": 13.12329010107276,
+      "primary_geometric_mean_ratio": 0.865286016229048,
+      "primary_case_count": 6,
+      "all_outputs_exact": true,
+      "all_single_cases_attempts_one": true,
+      "kind": "summary"
+    },
+    {
+      "label": "2000",
+      "elapsed_seconds": 40.163597451999976,
+      "cases": [
+        {
+          "id": "simple-cpp17",
+          "language": "cpp17",
+          "profile": "simple",
+          "primary": true,
+          "samples_cpu_ms": [
+            1145,
+            1138,
+            1153
+          ],
+          "mean_cpu_ms": 1145.3333333333333,
+          "sample_sd_cpu_ms": 7.505553499465135,
+          "median_cpu_ms": 1145,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 1198,
+          "ratio": 0.9560378408458542,
+          "difference_percent": -4.396215915414581,
+          "absolute_log_ratio": 0.04495778423935837
+        },
+        {
+          "id": "dependent-cpp17",
+          "language": "cpp17",
+          "profile": "dependent",
+          "primary": true,
+          "samples_cpu_ms": [
+            1336,
+            1353,
+            1362
+          ],
+          "mean_cpu_ms": 1350.3333333333333,
+          "sample_sd_cpu_ms": 13.203534880225574,
+          "median_cpu_ms": 1353,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 1185.25,
+          "ratio": 1.1392814455459466,
+          "difference_percent": 13.928144554594656,
+          "absolute_log_ratio": 0.13039775275235305
+        },
+        {
+          "id": "sequential-cpp17",
+          "language": "cpp17",
+          "profile": "sequential",
+          "primary": true,
+          "samples_cpu_ms": [
+            840,
+            850,
+            855
+          ],
+          "mean_cpu_ms": 848.3333333333334,
+          "sample_sd_cpu_ms": 7.637626158259733,
+          "median_cpu_ms": 850,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 805.75,
+          "ratio": 1.0528493122349778,
+          "difference_percent": 5.28493122349778,
+          "absolute_log_ratio": 0.05150011962096623
+        },
+        {
+          "id": "pointer-cpp17",
+          "language": "cpp17",
+          "profile": "pointer",
+          "primary": true,
+          "samples_cpu_ms": [
+            800,
+            812,
+            822
+          ],
+          "mean_cpu_ms": 811.3333333333334,
+          "sample_sd_cpu_ms": 11.015141094572204,
+          "median_cpu_ms": 812,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 780,
+          "ratio": 1.0401709401709403,
+          "difference_percent": 4.017094017094025,
+          "absolute_log_ratio": 0.03938506519572545
+        },
+        {
+          "id": "search-cpp17",
+          "language": "cpp17",
+          "profile": "search",
+          "primary": true,
+          "samples_cpu_ms": [
+            824,
+            825,
+            822
+          ],
+          "mean_cpu_ms": 823.6666666666666,
+          "sample_sd_cpu_ms": 1.5275252316519468,
+          "median_cpu_ms": 824,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 786.125,
+          "ratio": 1.0477553400116606,
+          "difference_percent": 4.77553400116606,
+          "absolute_log_ratio": 0.04665010445683297
+        },
+        {
+          "id": "branches-cpp17",
+          "language": "cpp17",
+          "profile": "branches",
+          "primary": true,
+          "samples_cpu_ms": [
+            1030,
+            1036,
+            1036
+          ],
+          "mean_cpu_ms": 1034.0,
+          "sample_sd_cpu_ms": 3.4641016151377544,
+          "median_cpu_ms": 1036,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 1193.125,
+          "ratio": 0.8666317443687794,
+          "difference_percent": -13.336825563122057,
+          "absolute_log_ratio": 0.14314113941163767
+        },
+        {
+          "id": "python313:dependent:5000000",
+          "language": "python313",
+          "profile": "dependent",
+          "primary": false,
+          "samples_cpu_ms": [
+            1665,
+            1675,
+            1716
+          ],
+          "mean_cpu_ms": 1685.3333333333333,
+          "sample_sd_cpu_ms": 27.024680078279065,
+          "median_cpu_ms": 1675,
+          "baseline_date": "2026-11-30",
+          "baseline_mean_cpu_ms": 1620.6666666666667,
+          "ratio": 1.0399012751953927,
+          "difference_percent": 3.990127519539266,
+          "absolute_log_ratio": 0.03912578095062451
+        },
+        {
+          "id": "java8:dependent:95000000",
+          "language": "java8",
+          "profile": "dependent",
+          "primary": false,
+          "samples_cpu_ms": [
+            891,
+            890,
+            904
+          ],
+          "mean_cpu_ms": 895.0,
+          "sample_sd_cpu_ms": 7.810249675906654,
+          "median_cpu_ms": 891,
+          "baseline_date": "2026-11-30",
+          "baseline_mean_cpu_ms": 805.6666666666666,
+          "ratio": 1.1108812577575506,
+          "difference_percent": 11.088125775755064,
+          "absolute_log_ratio": 0.10515362623948202
+        }
+      ],
+      "primary_mean_absolute_log_ratio": 0.07600532761281228,
+      "primary_mean_absolute_percent_error": 7.6231242124815255,
+      "primary_geometric_mean_ratio": 1.0133946009598278,
+      "primary_case_count": 6,
+      "all_outputs_exact": true,
+      "all_single_cases_attempts_one": true,
+      "kind": "summary"
+    },
+    {
+      "label": "1500",
+      "elapsed_seconds": 52.72131878400023,
+      "cases": [
+        {
+          "id": "simple-cpp17",
+          "language": "cpp17",
+          "profile": "simple",
+          "primary": true,
+          "samples_cpu_ms": [
+            1531,
+            1527,
+            1526
+          ],
+          "mean_cpu_ms": 1528.0,
+          "sample_sd_cpu_ms": 2.6457513110645907,
+          "median_cpu_ms": 1527,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 1198,
+          "ratio": 1.2754590984974958,
+          "difference_percent": 27.545909849749584,
+          "absolute_log_ratio": 0.24330619105107115
+        },
+        {
+          "id": "dependent-cpp17",
+          "language": "cpp17",
+          "profile": "dependent",
+          "primary": true,
+          "samples_cpu_ms": [
+            1792,
+            1797,
+            1796
+          ],
+          "mean_cpu_ms": 1795.0,
+          "sample_sd_cpu_ms": 2.6457513110645907,
+          "median_cpu_ms": 1796,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 1185.25,
+          "ratio": 1.514448428601561,
+          "difference_percent": 51.44484286015609,
+          "absolute_log_ratio": 0.4150512991401516
+        },
+        {
+          "id": "sequential-cpp17",
+          "language": "cpp17",
+          "profile": "sequential",
+          "primary": true,
+          "samples_cpu_ms": [
+            1111,
+            1115,
+            1112
+          ],
+          "mean_cpu_ms": 1112.6666666666667,
+          "sample_sd_cpu_ms": 2.0816659994661326,
+          "median_cpu_ms": 1112,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 805.75,
+          "ratio": 1.3809080566759748,
+          "difference_percent": 38.09080566759748,
+          "absolute_log_ratio": 0.32274129485812353
+        },
+        {
+          "id": "pointer-cpp17",
+          "language": "cpp17",
+          "profile": "pointer",
+          "primary": true,
+          "samples_cpu_ms": [
+            976,
+            989,
+            1006
+          ],
+          "mean_cpu_ms": 990.3333333333334,
+          "sample_sd_cpu_ms": 15.044378795195676,
+          "median_cpu_ms": 989,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 780,
+          "ratio": 1.2696581196581198,
+          "difference_percent": 26.96581196581198,
+          "absolute_log_ratio": 0.23874766711086065
+        },
+        {
+          "id": "search-cpp17",
+          "language": "cpp17",
+          "profile": "search",
+          "primary": true,
+          "samples_cpu_ms": [
+            1081,
+            1080,
+            1082
+          ],
+          "mean_cpu_ms": 1081.0,
+          "sample_sd_cpu_ms": 1.0,
+          "median_cpu_ms": 1081,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 786.125,
+          "ratio": 1.3750993798696136,
+          "difference_percent": 37.50993798696136,
+          "absolute_log_ratio": 0.3185260047755408
+        },
+        {
+          "id": "branches-cpp17",
+          "language": "cpp17",
+          "profile": "branches",
+          "primary": true,
+          "samples_cpu_ms": [
+            1372,
+            1371,
+            1369
+          ],
+          "mean_cpu_ms": 1370.6666666666667,
+          "sample_sd_cpu_ms": 1.5275252316519468,
+          "median_cpu_ms": 1371,
+          "baseline_date": "2026-10-22",
+          "baseline_mean_cpu_ms": 1193.125,
+          "ratio": 1.1488039112973634,
+          "difference_percent": 14.880391129736337,
+          "absolute_log_ratio": 0.13872132398687928
+        },
+        {
+          "id": "python313:dependent:5000000",
+          "language": "python313",
+          "profile": "dependent",
+          "primary": false,
+          "samples_cpu_ms": [
+            2479,
+            2237,
+            2234
+          ],
+          "mean_cpu_ms": 2316.6666666666665,
+          "sample_sd_cpu_ms": 140.5927926080613,
+          "median_cpu_ms": 2237,
+          "baseline_date": "2026-11-30",
+          "baseline_mean_cpu_ms": 1620.6666666666667,
+          "ratio": 1.4294529000411351,
+          "difference_percent": 42.94529000411351,
+          "absolute_log_ratio": 0.357291783682769
+        },
+        {
+          "id": "java8:dependent:95000000",
+          "language": "java8",
+          "profile": "dependent",
+          "primary": false,
+          "samples_cpu_ms": [
+            1197,
+            1201,
+            1201
+          ],
+          "mean_cpu_ms": 1199.6666666666667,
+          "sample_sd_cpu_ms": 2.309401076758503,
+          "median_cpu_ms": 1201,
+          "baseline_date": "2026-11-30",
+          "baseline_mean_cpu_ms": 805.6666666666666,
+          "ratio": 1.4890359950351677,
+          "difference_percent": 48.90359950351677,
+          "absolute_log_ratio": 0.3981289273755478
+        }
+      ],
+      "primary_mean_absolute_log_ratio": 0.2795156301537712,
+      "primary_mean_absolute_percent_error": 32.7396165766688,
+      "primary_geometric_mean_ratio": 1.322489083341124,
+      "primary_case_count": 6,
+      "all_outputs_exact": true,
+      "all_single_cases_attempts_one": true,
+      "kind": "summary"
+    }
+  ],
+  "historical_baseline_note": "October 22 measured solo performance; CPU model clock text is not independent proof of a fixed old host clock. Python/Java auxiliary baseline is November 30.",
+  "observed_cpu_model": "AMD EPYC 7452 32-Core Processor",
+  "selected_policy": {
+    "min_khz": 2000000,
+    "max_khz": 2000000,
+    "boost": false,
+    "physical_cores": 24,
+    "logical_threads": 48,
+    "agents": 12
+  }
+}

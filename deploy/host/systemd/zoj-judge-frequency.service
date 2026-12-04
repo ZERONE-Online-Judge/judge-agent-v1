@@ -1,0 +1,14 @@
+[Unit]
+Description=Pin ZOJ judge AMD cores at the calibrated frequency
+After=systemd-modules-load.service
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/zoj-judge-frequency-amd.py apply
+ExecStartPost=/usr/bin/python3 /usr/local/sbin/zoj-judge-frequency-amd.py verify
+RemainAfterExit=yes
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target
