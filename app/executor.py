@@ -1174,6 +1174,8 @@ class JudgeExecutor:
                 meta, timeout_seconds, wall_time_seconds,
             )
             completed.output_limit_exceeded = output_limit_exceeded
+            # A program can exit 137 or send itself SIGKILL without an OOM.
+            completed.isolate_oom_killed = "cg-oom-killed" in meta
             return completed
         except FileNotFoundError as error:
             return subprocess.CompletedProcess(command, 127, "", str(error))
@@ -1290,7 +1292,7 @@ class JudgeExecutor:
     def _isolate_message(self, meta: dict[str, str], returncode: int) -> str:
         if meta.get("status") == "TO":
             return "time limit exceeded"
-        if returncode == 137 or "cg-oom-killed" in meta:
+        if "cg-oom-killed" in meta:
             return "memory limit exceeded"
         return meta.get("message", "")
 
@@ -1303,7 +1305,8 @@ class JudgeExecutor:
         self,
         completed: subprocess.CompletedProcess[str],
     ) -> bool:
-        if completed.returncode in {137, -signal.SIGKILL}:
+        if (completed.returncode in {137, -signal.SIGKILL}
+                and getattr(completed, "isolate_oom_killed", None) is not False):
             return True
 
         command = list(completed.args) if isinstance(completed.args, list) else []

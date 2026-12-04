@@ -554,6 +554,53 @@ def test_silent_isolate_keeps_fatal_metadata_as_execution_error(tmp_path, monkey
     assert completed.execution_timing.timeout_origin == "unknown"
 
 
+@pytest.mark.parametrize(("status", "exit_field", "oom_field", "command", "stderr", "expected", "message"), [
+    ("RE", "exitcode:137", "", ["fixture"], "", "runtime_error", "Exited with error status 137"),
+    ("SG", "exitsig:9", "", ["fixture"], "", "runtime_error", "Caught fatal signal 9"),
+    ("SG", "exitsig:9", "cg-oom-killed:1\n", ["fixture"], "", "memory_limit_exceeded", "memory limit exceeded"),
+    ("RE", "exitcode:137", "cg-oom-killed:1\n", ["fixture"], "", "memory_limit_exceeded", "memory limit exceeded"),
+    ("RE", "exitcode:1", "", ["python3", "main.py"], "MemoryError\n", "memory_limit_exceeded", "memory limit exceeded"),
+    ("RE", "exitcode:1", "", ["java", "Main"], "java.lang.OutOfMemoryError: Java heap space\n", "memory_limit_exceeded", "memory limit exceeded"),
+    ("RE", "exitcode:137", "", ["java", "Main"], "java.lang.OutOfMemoryError: Java heap space\n", "memory_limit_exceeded", "memory limit exceeded"),
+])
+def test_isolate_memory_verdict_uses_oom_evidence_not_exit_137(
+    tmp_path, monkeypatch, status, exit_field, oom_field, command, stderr, expected, message,
+):
+    executor = JudgeExecutor(tmp_path, sandbox_mode="isolate")
+    monkeypatch.setattr(executor, "_prepare_command", lambda *args: command)
+
+    def isolate(args, **kwargs):
+        if "--run" in args:
+            meta_path = next(part.split("=", 1)[1] for part in args if part.startswith("--meta="))
+            meta_message = f"Exited with error status {exit_field.split(':')[1]}" if status == "RE" else "Caught fatal signal 9"
+            Path(meta_path).write_text(
+                f"status:{status}\ntime:0.1\ntime-wall:0.2\n{exit_field}\n{oom_field}message:{meta_message}\n",
+                encoding="utf-8",
+            )
+            kwargs["stderr"].write(stderr.encode())
+            kwargs["stderr"].flush()
+            return subprocess.CompletedProcess(args, 1, "", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr("app.executor.subprocess.run", isolate)
+    result = executor.judge({
+        "judge_job_id": "oom-evidence",
+        "submission": {"language": "cpp17", "source_code": "fixture", "submission_kind": "operator_test"},
+        "problem": {"time_limit_ms": 1000, "memory_limit_mb": 128},
+        "testcases": [{"display_order": 1, "input_text": "", "output_text": ""}],
+        "collect_all_results": True,
+    })
+    assert result.status == expected
+    assert message in (result.message or "")
+    assert result.testcase_results[0]["final_status"] == expected
+
+
+@pytest.mark.parametrize("returncode", [137, -9])
+def test_unmeasured_local_signal_fallback_keeps_existing_memory_mapping(tmp_path, returncode):
+    executor = JudgeExecutor(tmp_path, sandbox_mode="local")
+    assert executor._is_memory_limit_result(subprocess.CompletedProcess(["fixture"], returncode, "", ""))
+
+
 @pytest.mark.parametrize(("expected", "actual", "matches"), [
     (" abc \r\n\n def   \n", "abc\n\n def", True),
     ("\u2000\n\r\t", "", True),
