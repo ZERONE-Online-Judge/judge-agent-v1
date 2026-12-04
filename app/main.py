@@ -12,6 +12,7 @@ from app.editor_executor import EditorExecutor, cleanup_editor_containers
 from app.editor_protocol import PROTOCOL
 from app.log_forwarder import LogForwarder
 from app.settings import settings
+from app.workspace_registry import WorkspaceRegistry
 
 import subprocess
 
@@ -120,7 +121,8 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
             except RuntimeError as error:
                 print(f"[judge-agent] testcase progress report failed: {error}")
                 handle_backend_error(error)
-        result = executor.judge(job, progress=report_progress, case_progress=report_case)
+        result = executor.judge(job, progress=report_progress, case_progress=report_case,
+                                cancelled=lease_lost.is_set)
         report = dict(
             job_id=job["judge_job_id"],
             lease_token=job["lease_token"],
@@ -175,12 +177,22 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
 
 
 def main() -> None:
+    # Local mode exists for explicit developer tests, never online capability.
+    if settings.sandbox_mode != "isolate" or settings.checker_sandbox_mode != "isolate":
+        raise RuntimeError("online judge requires isolate for compilers and checkers")
+    with WorkspaceRegistry(settings.work_root).instance():
+        return _run_main()
+
+
+def _run_main() -> None:
     import hashlib
     from app.runtime_policy import runtime_fingerprint
     from app.judge_catalog import PROFILES, INTERNAL_PROFILE_IDS
     faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
     cleanup_isolate_boxes()
     cleanup_editor_containers(settings.node_name)
+    recovered = WorkspaceRegistry(settings.work_root).sweep()
+    print(f"[judge-agent] recovered workspaces {recovered}", flush=True)
     client = BackendClient()
     executor = JudgeExecutor()
     editor_executor = EditorExecutor()

@@ -86,7 +86,7 @@ def test_progress_upload_failure_and_final_retry_preserve_all_evidence(monkeypat
     client, executor = Mock(), Mock()
     cases = [{'index': index, 'final_status': 'accepted', 'output_base64': 'NQo=',
               'output_total_bytes': 2, 'output_truncated': False} for index in range(1, 20)]
-    def execute(job, progress, case_progress):
+    def execute(job, progress, case_progress, cancelled=None):
         for current, case in enumerate(cases, 1):
             case_progress(case, current, len(cases))
         return ExecutionResult('accepted', testcase_results=cases)

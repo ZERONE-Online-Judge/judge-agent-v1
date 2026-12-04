@@ -38,7 +38,7 @@ RUN /usr/bin/gcc -O2 -Wall -Wextra -Werror /tmp/launch.c -o /tmp/editor-launch
 FROM runtime-base AS editor-runtime
 COPY execute.py /opt/editor/execute.py
 COPY go_cache_prog.py /usr/local/lib/zoj-go-cache-prog.py
-COPY runtime_policy.py execution_protocol.py judge_catalog.py go_cache_prog.py /opt/editor/app/
+COPY runtime_policy.py execution_protocol.py judge_catalog.py go_cache_prog.py zip_safety.py /opt/editor/app/
 RUN touch /opt/editor/app/__init__.py && chmod 755 /opt/editor /opt/editor/app \
     && chmod 644 /opt/editor/execute.py /opt/editor/app/* /usr/local/lib/zoj-go-cache-prog.py
 COPY --from=launcher /tmp/editor-launch /opt/editor/launch

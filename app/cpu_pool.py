@@ -1,5 +1,6 @@
 """Bound concurrent ZOJ work to distinct guest CPUs and Isolate box IDs."""
 from contextlib import contextmanager
+from concurrent.futures import CancelledError
 import fcntl
 import os
 from pathlib import Path
@@ -42,9 +43,11 @@ class CpuPool:
                 temporary.replace(path)
 
     @contextmanager
-    def lease(self):
+    def lease(self, cancelled=None):
         # flock also coordinates compiler, checker, Editor and agent processes.
         while True:
+            if cancelled is not None and cancelled():
+                raise CancelledError("CPU lease wait was cancelled")
             for index, cpu in enumerate(self.cpus):
                 lock = (self.lock_root / f"box-{self.base+index}.lock").open("a")
                 try:

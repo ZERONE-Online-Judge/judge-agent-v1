@@ -196,7 +196,7 @@ def test_only_csharp_compile_raises_the_container_descriptor_cap(monkeypatch,tmp
     from io import BytesIO
     value=wire({},[TOOLS["python311"],"-c","pass"],compile_language=language)
     archive=pack(value)
-    monkeypatch.setattr(editor_executor,"settings",SimpleNamespace(work_root=tmp_path,internal_api_base_url="http://localhost/api",object_read_timeout_seconds=10))
+    monkeypatch.setattr(editor_executor,"settings",SimpleNamespace(work_root=tmp_path,internal_api_base_url="http://localhost/api",object_read_timeout_seconds=10,memory_budget_mb=None))
     monkeypatch.setattr(editor_executor,"resolve_object_url",lambda *args:"synthetic-object")
     monkeypatch.setattr(editor_executor,"urlopen",lambda *args,**kwargs:BytesIO(archive))
     calls=[]

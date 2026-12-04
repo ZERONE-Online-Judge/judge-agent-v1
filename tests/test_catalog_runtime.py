@@ -149,7 +149,7 @@ def test_opaque_executor_forwards_verified_full_catalog_to_supervisor(tmp_path, 
     from app.judge_catalog import CATALOG_ID
     monkeypatch.setattr(editor_executor, 'settings', SimpleNamespace(work_root=tmp_path/'work',
         internal_api_base_url='http://localhost/api', object_read_timeout_seconds=10,
-        editor_runtime_image='staged-runtime', editor_renderer_image='staged-renderer'))
+        editor_runtime_image='staged-runtime', editor_renderer_image='staged-renderer', memory_budget_mb=None))
     def docker(args, **kwargs):
         query=args[-1]
         value=CATALOG_ID if 'zoj.catalog_id' in query else CATALOG_DIGEST if 'zoj.catalog_digest' in query else 'v2' if 'index' in query else 'sha256:'+'a'*64
@@ -171,7 +171,12 @@ def test_opaque_executor_forwards_verified_full_catalog_to_supervisor(tmp_path, 
     result=editor_executor.EditorExecutor().execute({**bundle_profile(),'runtime':'runtime',
             'input_url':archive.as_uri(),'input_sha256':hashlib.sha256(wire).hexdigest()})
     assert result['status']=='ok'
-    assert not list((tmp_path/'work').iterdir())
+    assert {p.name for p in (tmp_path/'work').iterdir()} == {'memory-leases', '.workspace-registry'}
+    assert {p.name for p in (tmp_path/'work'/'.workspace-registry').iterdir()} == {'registry.lock'}
+    import fcntl
+    for path in (tmp_path/'work'/'memory-leases').iterdir():
+        with path.open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.mark.parametrize('role',['runtime','renderer'])

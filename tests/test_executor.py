@@ -1036,3 +1036,57 @@ def test_zoj_runtime_memory_failures_are_mle(tmp_path,interpreter):
 # The host interpreter/compiler only exercises verdict semantics here.
 # Exact catalog toolchains are exercised by the isolated staging harness.
 pytestmark = pytest.mark.usefixtures("host_runtime_for_verdict_semantics")
+
+
+
+def test_isolate_private_stdio_can_reopen_own_proc_fds_and_cleanup(tmp_path,monkeypatch):
+    import os
+    import stat
+    executor=JudgeExecutor(tmp_path,sandbox_mode="isolate")
+    descriptors=[]
+    def isolate(command,**kwargs):
+        if "--run" in command:
+            for stream,mode in [("stdin",0o444),("stdout",0o666),("stderr",0o666)]:
+                descriptor=kwargs[stream].fileno();descriptors.append(descriptor)
+                metadata=os.fstat(descriptor)
+                assert stat.S_ISREG(metadata.st_mode) and metadata.st_nlink==0
+                assert stat.S_IMODE(metadata.st_mode)==mode
+            # Node/TypeScript BOJ examples reopen /dev/stdin and /dev/stdout,
+            # which resolve to these private anonymous descriptors in Isolate.
+            with open(f"/proc/self/fd/{kwargs['stdin'].fileno()}","rb") as source:
+                assert source.read()==b"19 23\n"
+            with open(f"/proc/self/fd/{kwargs['stdout'].fileno()}","wb") as output:
+                output.write(b"42\n")
+            with open(f"/proc/self/fd/{kwargs['stderr'].fileno()}","wb") as error:
+                error.write(b"bounded diagnostic")
+            meta_path=next(value.split("=",1)[1] for value in command if value.startswith("--meta="))
+            Path(meta_path).write_text("time:0.001\ntime-wall:0.002\nexitcode:0\n")
+        return subprocess.CompletedProcess(command,0,"","")
+    monkeypatch.setattr("app.executor.subprocess.run",isolate)
+    result=executor._run_isolate_box(["fixture"],tmp_path,1.0,"19 23\n",tmp_path,128,0)
+    assert result.returncode==0 and result.stdout=="42\n" and result.stderr=="bounded diagnostic"
+    for descriptor in descriptors:
+        with pytest.raises(OSError):os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("missing_binary",[False,True])
+def test_compiler_sandbox_setup_failure_is_infrastructure_error(tmp_path,monkeypatch,missing_binary):
+    executor=JudgeExecutor(tmp_path,sandbox_mode="isolate")
+    def isolate(command,**kwargs):
+        if "--init" in command:
+            if missing_binary:raise FileNotFoundError("synthetic missing isolate")
+            return subprocess.CompletedProcess(command,2,"","synthetic init failure")
+        return subprocess.CompletedProcess(command,0,"","")
+    monkeypatch.setattr("app.executor.subprocess.run",isolate)
+    result=executor._prepare_command(tmp_path,"cpp17","int main(){}")
+    assert isinstance(result,ExecutionResult)
+    assert result.status=="system_error"
+    assert "isolate:" in result.message
+
+
+@pytest.mark.parametrize(("returncode","message"),[(124,"time limit exceeded"),(137,"memory limit exceeded"),(1,"syntax error")])
+def test_compiler_resource_and_source_failures_remain_compile_errors(tmp_path,monkeypatch,returncode,message):
+    executor=JudgeExecutor(tmp_path,sandbox_mode="isolate")
+    monkeypatch.setattr(executor,"_run_compiler",lambda *a,**k:subprocess.CompletedProcess(a[0],returncode,"",message))
+    result=executor._prepare_command(tmp_path,"cpp17","int main(){}")
+    assert result.status=="compile_error" and message in result.message

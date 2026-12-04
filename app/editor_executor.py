@@ -7,9 +7,14 @@ import shutil
 import subprocess
 import tempfile
 import time
+import math
+import zipfile
 from urllib.request import urlopen
 from uuid import uuid4
-from .editor_protocol import PROTOCOL, MAX_WIRE_BYTES, unpack, validate_result
+from .editor_protocol import PROTOCOL, MAX_WIRE_BYTES, MAX_FILES_BYTES, unpack, validate_result, config as validate_config
+from .zip_safety import preflight_zip
+from .memory_pool import MemoryPool, physical_budget_mib
+from .workspace_registry import WorkspaceRegistry
 from .object_urls import resolve_object_url
 from .settings import settings
 from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, assert_assignment_profile, bundle_profile
@@ -46,35 +51,86 @@ class EditorExecutor:
         self.revision = hashlib.sha256(json.dumps(self.images, sort_keys=True).encode()).hexdigest() if self.capabilities else None
 
     def execute(self, job, cancelled=lambda: False):
-        pool = production_pool(settings)
-        if pool:
-            with pool.lease() as (_, cpu):
-                return self._execute(job, cancelled, cpu)
         return self._execute(job, cancelled)
 
-    def _execute(self, job, cancelled, cpu=None):
+    @staticmethod
+    def _memory_requirement(archive):
+        preflight_zip(archive, max_entries=2001, max_directory_bytes=2001*512)
+        with zipfile.ZipFile(archive) as bundle:
+            if bundle.getinfo("manifest.json").file_size > 2*1024**2:
+                raise ValueError("Manifest exceeds limit")
+            manifest = json.loads(bundle.read("manifest.json"))
+            config = validate_config(manifest["config"])
+            files = manifest["files"]
+            if not isinstance(files, dict) or not 1 <= len(files) <= 2000:
+                raise ValueError("Invalid execution files")
+            raw_bytes = sum(bundle.getinfo("blobs/" + entry["sha256"]).file_size for entry in files.values())
+            if raw_bytes > MAX_FILES_BYTES:
+                raise ValueError("Execution files exceed 512MiB")
+            base64_bytes = sum((bundle.getinfo("blobs/" + entry["sha256"]).file_size + 2)//3*4 for entry in files.values())
+        archive.seek(0, 2)
+        wire_bytes = archive.tell()
+        archive.seek(0)
+        overhead_mb = 256 + math.ceil((base64_bytes*3 + config["output_bytes"]*3)/1024**2)
+        parent_mb = 1024 + math.ceil((wire_bytes + raw_bytes*2)/1024**2)
+        return config["memory_mb"] + overhead_mb + parent_mb
+
+    def _execute(self, job, cancelled):
         assert_assignment_profile(job)
         if job["runtime_profile_id"] != bundle_profile("editor-" + job["runtime"] + "-v2")["runtime_profile_id"]:
             raise RuntimeError("runtime_profile_mismatch")
         if not self.capabilities:
             raise RuntimeError("Editor 실행 이미지가 준비되지 않았습니다.")
         target = resolve_object_url(job["input_url"], settings.internal_api_base_url, os.getenv("JUDGE_OBJECT_URL_ORIGINS", ""))
-        with urlopen(target, timeout=settings.object_read_timeout_seconds) as response:
-            archive = response.read(MAX_WIRE_BYTES + 1)
-        if len(archive) > MAX_WIRE_BYTES or hashlib.sha256(archive).hexdigest() != job["input_sha256"]:
-            raise RuntimeError("Editor 실행 자료의 무결성 검사가 실패했습니다.")
-        payload = unpack(archive)
-        if any(payload[field] != job[field] for field in ("catalog_id", "catalog_digest", "runtime_profile_id")):
-            raise RuntimeError("runtime_profile_mismatch")
-        if payload["runtime"] != job["runtime"]:
-            raise RuntimeError("Editor 실행 환경이 일치하지 않습니다.")
+        # Spool the wire archive before reserving its larger decoded/child
+        # footprint. No full archive is retained while waiting for memory.
+        with tempfile.TemporaryFile() as archive:
+            digest = hashlib.sha256()
+            size = 0
+            with urlopen(target, timeout=settings.object_read_timeout_seconds) as response:
+                while True:
+                    if cancelled():
+                        raise RuntimeError("Editor 작업이 취소되었습니다.")
+                    chunk = response.read(1024**2)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_WIRE_BYTES:
+                        raise RuntimeError("Editor 실행 자료의 용량 한도를 초과했습니다.")
+                    digest.update(chunk)
+                    archive.write(chunk)
+            if digest.hexdigest() != job["input_sha256"]:
+                raise RuntimeError("Editor 실행 자료의 무결성 검사가 실패했습니다.")
+            archive.seek(0)
+            required_mb = self._memory_requirement(archive)
+            memory = MemoryPool(settings.work_root / "memory-leases", physical_budget_mib(settings.memory_budget_mb))
+            with memory.stage(required_mb, cancelled=cancelled):
+                payload = unpack(archive.read())
+                if any(payload[field] != job[field] for field in ("catalog_id", "catalog_digest", "runtime_profile_id")):
+                    raise RuntimeError("runtime_profile_mismatch")
+                if payload["runtime"] != job["runtime"]:
+                    raise RuntimeError("Editor 실행 환경이 일치하지 않습니다.")
+                pool = production_pool(settings)
+                if pool:
+                    with pool.lease(cancelled=cancelled) as (_, cpu):
+                        return self._run_payload(payload, cancelled, cpu)
+                return self._run_payload(payload, cancelled)
+
+    def _run_payload(self, payload, cancelled, cpu=None):
+        folder = settings.work_root / ("editor-task-" + uuid4().hex)
+        with WorkspaceRegistry(settings.work_root).lease(folder, "editor"):
+            folder.mkdir()
+            try:
+                return self._run_payload_in_workspace(payload, cancelled, cpu, folder)
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+
+    def _run_payload_in_workspace(self, payload, cancelled, cpu, folder):
         config = payload["config"]
         # Reserve parsing/output buffers for the trusted supervisor separately.
         # The runtime still enforces config["memory_mb"] on uploaded code.
-        overhead_mb = 256 + (sum(len(entry["base64"]) for entry in payload["files"].values()) * 3 + config["output_bytes"] * 3) // 1024**2
+        overhead_mb = 256 + math.ceil((sum(len(entry["base64"]) for entry in payload["files"].values()) * 3 + config["output_bytes"] * 3) / 1024**2)
         name = "zoj-editor-task-" + uuid4().hex
-        settings.work_root.mkdir(parents=True, exist_ok=True)
-        folder = Path(tempfile.mkdtemp(prefix="editor-task-", dir=settings.work_root))
         args = ["docker", "run", "-i", "--name", name, "--label", "zoj.editor.node=" + getattr(settings,"node_name","judge-demo"), "--network=none", "--read-only", "--cap-drop=ALL",
                 "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=KILL", "--cap-add=DAC_OVERRIDE",
                 "--security-opt=no-new-privileges", "--pids-limit=128", "--cpus=1",
@@ -85,7 +141,11 @@ class EditorExecutor:
             args.insert(2, f"--cpuset-cpus={cpu}")
         proc = None
         try:
-            (folder / "input.json").write_text(json.dumps({"config": config, "files": payload["files"], **{key: payload[key] for key in ("catalog_id", "catalog_digest", "runtime_profile_id")}}))
+            with (folder / "input.json").open("w", encoding="utf-8") as stream:
+                json.dump({"config": config, "files": payload["files"], **{key: payload[key] for key in ("catalog_id", "catalog_digest", "runtime_profile_id")}}, stream)
+            # The child reads its private spool; release parent base64 inputs
+            # before child execution and result decoding can overlap them.
+            payload["files"].clear()
             with (folder / "input.json").open("rb") as inp, (folder / "result.json").open("wb") as out, (folder / "error.txt").open("wb") as err:
                 proc = subprocess.Popen(args, stdin=inp, stdout=out, stderr=err)
                 deadline = time.monotonic() + config["wall_seconds"] + 15
@@ -119,7 +179,6 @@ class EditorExecutor:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
-            shutil.rmtree(folder, ignore_errors=True)
 
 
 

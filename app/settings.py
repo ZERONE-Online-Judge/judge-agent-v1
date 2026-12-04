@@ -31,6 +31,10 @@ class Settings:
     isolate_box_id_base: int = int(os.getenv("JUDGE_ISOLATE_BOX_ID_BASE", "100"))
     isolate_box_id_count: int = int(os.getenv("JUDGE_ISOLATE_BOX_ID_COUNT", "1000"))
     output_limit_bytes: int = int(os.getenv("JUDGE_OUTPUT_LIMIT_BYTES", str(DEFAULT_OUTPUT_LIMIT_BYTES)))
+    checker_cache_max_bytes: int = int(os.getenv("JUDGE_CHECKER_CACHE_MAX_BYTES", str(2 * 1024**3)))
+    checker_cache_max_entries: int = int(os.getenv("JUDGE_CHECKER_CACHE_MAX_ENTRIES", "256"))
+    checker_cache_idle_seconds: int = int(os.getenv("JUDGE_CHECKER_CACHE_IDLE_SECONDS", str(7 * 86400)))
+    memory_budget_mb: int | None = int(os.environ["JUDGE_MEMORY_BUDGET_MB"]) if os.getenv("JUDGE_MEMORY_BUDGET_MB") else None
     run_once: bool = os.getenv("JUDGE_RUN_ONCE", "false").lower() == "true"
 
 
