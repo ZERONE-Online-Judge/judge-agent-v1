@@ -180,3 +180,32 @@ def test_native_icpc_compiler_artifact_and_execution(native,language):
     assert result['status']=='ok' and result['exit_code']==0,result
     assert base64.b64decode(result['output_base64'])==b'42\n'
     assert result['cpu_ms']>0 and result['memory_kb']>0
+
+
+@pytest.mark.parametrize(("compile_language","expected"), [("csharp",1024),("cpp17",128),(None,128)])
+def test_native_compiler_descriptor_allowance_is_scoped(native,compile_language,expected):
+    value=wire({},[TOOLS["python311"],"-c","import resource; print(resource.getrlimit(resource.RLIMIT_NOFILE)[0])"],
+               compile_language=compile_language,cpu_ms=30000,memory_mb=128)
+    result=native(value)
+    assert result["status"]=="ok" and result["exit_code"]==0,result
+    assert base64.b64decode(result["output_base64"])==str(expected).encode()+b"\n"
+
+
+@pytest.mark.parametrize(("language","expected"), [("csharp","nofile=1024:1024"),("cpp17","nofile=256:256"),(None,"nofile=256:256")])
+def test_only_csharp_compile_raises_the_container_descriptor_cap(monkeypatch,tmp_path,language,expected):
+    from io import BytesIO
+    value=wire({},[TOOLS["python311"],"-c","pass"],compile_language=language)
+    archive=pack(value)
+    monkeypatch.setattr(editor_executor,"settings",SimpleNamespace(work_root=tmp_path,internal_api_base_url="http://localhost/api",object_read_timeout_seconds=10))
+    monkeypatch.setattr(editor_executor,"resolve_object_url",lambda *args:"synthetic-object")
+    monkeypatch.setattr(editor_executor,"urlopen",lambda *args,**kwargs:BytesIO(archive))
+    calls=[]
+    def capture(args,**kwargs):
+        calls.append(args)
+        raise RuntimeError("captured isolated launch")
+    monkeypatch.setattr(editor_executor.subprocess,"Popen",capture)
+    instance=EditorExecutor.__new__(EditorExecutor);instance.images={"runtime":"sha256:"+"a"*64};instance.capabilities=["editor-execute-v1"]
+    with pytest.raises(RuntimeError,match="captured isolated launch"):
+        instance._execute({**bundle_profile(),"runtime":"runtime","input_url":"unused","input_sha256":hashlib.sha256(archive).hexdigest()},lambda:False)
+    assert expected in calls[0]
+    assert "--network=none" in calls[0] and "--read-only" in calls[0] and "--pids-limit=128" in calls[0]

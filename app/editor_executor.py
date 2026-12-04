@@ -79,7 +79,7 @@ class EditorExecutor:
                 "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=KILL", "--cap-add=DAC_OVERRIDE",
                 "--security-opt=no-new-privileges", "--pids-limit=128", "--cpus=1",
                 f"--memory={config['memory_mb'] + overhead_mb}m", f"--memory-swap={config['memory_mb'] + overhead_mb}m",
-                "--ulimit", "nofile=256:256", "--ulimit", "core=0:0", "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
+                "--ulimit", ("nofile=1024:1024" if config.get("compile_language") == "csharp" else "nofile=256:256"), "--ulimit", "core=0:0", "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
                 "--volume", "/work", "--workdir=/work", self.images[payload["runtime"]]]
         if cpu is not None:
             args.insert(2, f"--cpuset-cpus={cpu}")

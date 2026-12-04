@@ -39,9 +39,10 @@ if not config.get("interactive"):
     os.chown(run_dir, 1000, 1000)
 
 
-def command(uid, cpu_ms, output_bytes, evidence, args):
+def command(uid, cpu_ms, output_bytes, evidence, args, open_files=128):
     # Keep one overflow byte as evidence, including for languages that catch EFBIG.
-    return ["/opt/editor/launch", str(uid), str(cpu_ms), str(output_bytes + 1), str(evidence), "--", *args]
+    return ["/opt/editor/launch", str(uid), str(cpu_ms), str(output_bytes + 1), str(evidence),
+            *(["1024"] if open_files == 1024 else []), "--", *args]
 
 
 def read_log(path):
@@ -135,6 +136,9 @@ memory_mb = config.get("memory_mb", 256)
 cpu_ms = config.get("cpu_ms", 1000)
 output_bytes = config.get("output_bytes", 1048576)
 wall_seconds = config.get("wall_seconds", cpu_ms / 1000 * 5 + 3)
+# Publishing the pinned .NET runtime needs more descriptors than user code.
+# Keep this allowance inside the trusted compile phase only.
+open_files = 1024 if config.get("compile_language") == "csharp" else 128
 env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/tmp", "TMPDIR": "/tmp"}
 env.update(config.get("environment", {}))
 if config.get("compile_language") == "typescript":
@@ -161,7 +165,7 @@ if config.get("interactive"):
     actor_evidence, evidence = root / ".actor-metrics", root / ".solution-metrics"
     actor = subprocess.Popen(command(1001, max(10000, cpu_ms * 5), output_bytes, actor_evidence, config["interactor_command"]), stdin=read_a, stdout=write_b, stderr=interactor_log,
         cwd=interactor_dir, env=env, start_new_session=True)
-    proc = subprocess.Popen(command(1000, cpu_ms, output_bytes, evidence, config["command"]), stdin=read_b, stdout=write_a, stderr=candidate_log,
+    proc = subprocess.Popen(command(1000, cpu_ms, output_bytes, evidence, config["command"], open_files), stdin=read_b, stdout=write_a, stderr=candidate_log,
         cwd=solution_dir, env=env, start_new_session=True)
     for fd in [read_a, write_a, read_b, write_b]:
         os.close(fd)
@@ -180,7 +184,7 @@ else:
     stdout_path, error_path = root / ".output", root / ".stderr"
     with input_path.open("rb") as input_stream, stdout_path.open("wb") as output_stream, error_path.open("wb") as error_stream:
         evidence = root / ".solution-metrics"
-        proc = subprocess.Popen(command(1000, cpu_ms, output_bytes, evidence, config["command"]), stdin=input_stream, stdout=output_stream, stderr=error_stream,
+        proc = subprocess.Popen(command(1000, cpu_ms, output_bytes, evidence, config["command"], open_files), stdin=input_stream, stdout=output_stream, stderr=error_stream,
             env=env, cwd=run_dir, start_new_session=True)
         result = supervise(proc, cpu_ms, memory_mb, wall_seconds, evidence)
     output_file = config.get("output_file", "stdout")
