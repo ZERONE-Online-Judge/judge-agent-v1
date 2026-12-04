@@ -1106,6 +1106,9 @@ class JudgeExecutor:
             run_command = [
                 "/usr/bin/isolate",
                 "--cg",
+                # Wrapper summaries share stderr with the submission unless
+                # silenced. Execution status and diagnostics remain in meta.
+                "--silent",
                 f"--box-id={box_id}",
                 f"--meta={meta_path}",
                 f"--time={timeout_seconds}",
@@ -1285,7 +1288,7 @@ class JudgeExecutor:
             return None
 
     def _isolate_message(self, meta: dict[str, str], returncode: int) -> str:
-        if returncode == 124:
+        if meta.get("status") == "TO":
             return "time limit exceeded"
         if returncode == 137 or "cg-oom-killed" in meta:
             return "memory limit exceeded"

@@ -479,6 +479,81 @@ def test_isolate_retains_output_limit_evidence(tmp_path, monkeypatch, size, stat
     assert completed.stdout_size == size
 
 
+@pytest.mark.parametrize("stderr_size,limit_hit", [
+    (0, False), (1023, False), (1024, False), (1025, True),
+])
+def test_isolate_summary_does_not_count_as_submission_stderr(tmp_path, monkeypatch, stderr_size, limit_hit):
+    executor = JudgeExecutor(tmp_path, sandbox_mode="isolate", output_limit_bytes=1024)
+    wrapper_summary = b"OK (0.000 sec real, 0.000 sec wall)\n"
+    assert len(wrapper_summary) == 36
+
+    def isolate(command, **kwargs):
+        if "--run" in command:
+            assert "--fsize=2" in command  # Preserve evidence of the user's byte N+1.
+            meta_path = next(part.split("=", 1)[1] for part in command if part.startswith("--meta="))
+            Path(meta_path).write_text("status:OK\ntime:0.1\ntime-wall:0.2\nexitcode:0\n", encoding="utf-8")
+            kwargs["stdout"].write(b"42\n")
+            kwargs["stderr"].write(b"e" * stderr_size)
+            # Isolate writes its own normal completion message to the parent's
+            # stderr unless silent, sharing the descriptor with the submission.
+            if "--silent" not in command:
+                kwargs["stderr"].write(wrapper_summary)
+            kwargs["stdout"].flush()
+            kwargs["stderr"].flush()
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("app.executor.subprocess.run", isolate)
+    completed = executor._run_isolate_box(["fixture"], tmp_path, 1.0, "", tmp_path, 128, 0)
+    assert completed.output_limit_exceeded is limit_hit
+    assert completed.returncode == (125 if limit_hit else 0)
+    assert completed.stdout == "42\n"
+    assert completed.stdout_size == 3
+    assert completed.stderr == "e" * min(stderr_size, 1024)
+
+
+def test_silent_isolate_preserves_runtime_exit_124_message(tmp_path, monkeypatch):
+    executor = JudgeExecutor(tmp_path, sandbox_mode="isolate")
+    message = "Exited with error status 124"
+
+    def isolate(command, **kwargs):
+        if "--run" in command:
+            meta_path = next(part.split("=", 1)[1] for part in command if part.startswith("--meta="))
+            Path(meta_path).write_text(f"status:RE\ntime:0.1\nexitcode:124\nmessage:{message}\n", encoding="utf-8")
+            if "--silent" not in command:
+                kwargs["stderr"].write((message + "\n").encode())
+                kwargs["stderr"].flush()
+            return subprocess.CompletedProcess(command, 1, "", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("app.executor.subprocess.run", isolate)
+    completed = executor._run_isolate_box(["fixture"], tmp_path, 1.0, "", tmp_path, 128, 0)
+    assert completed.returncode == 124
+    assert completed.execution_timing.status == "RE"
+    assert completed.execution_timing.timeout_origin is None
+    assert completed.stderr.strip() == message
+
+
+def test_silent_isolate_keeps_fatal_metadata_as_execution_error(tmp_path, monkeypatch):
+    executor = JudgeExecutor(tmp_path, sandbox_mode="isolate")
+
+    def isolate(command, **kwargs):
+        if "--run" in command:
+            meta_path = next(part.split("=", 1)[1] for part in command if part.startswith("--meta="))
+            Path(meta_path).write_text("status:XX\nmessage:Cannot enter control group\n", encoding="utf-8")
+            # Fatal diagnostics and meta:XX are emitted even with --silent.
+            kwargs["stderr"].write(b"Cannot enter control group\n")
+            kwargs["stderr"].flush()
+            return subprocess.CompletedProcess(command, 2, "", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("app.executor.subprocess.run", isolate)
+    completed = executor._run_isolate_box(["fixture"], tmp_path, 1.0, "", tmp_path, 128, 0)
+    assert completed.returncode == 127
+    assert completed.stderr.strip() == "Cannot enter control group"
+    assert completed.execution_error
+    assert completed.execution_timing.timeout_origin == "unknown"
+
+
 @pytest.mark.parametrize(("expected", "actual", "matches"), [
     (" abc \r\n\n def   \n", "abc\n\n def", True),
     ("\u2000\n\r\t", "", True),
