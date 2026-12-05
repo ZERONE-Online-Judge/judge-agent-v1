@@ -38,6 +38,10 @@ class TaskFSIdentityError(TaskFSError):
     pass
 
 
+class TaskFSUUIDMismatch(TaskFSIdentityError):
+    pass
+
+
 class TaskFSCleanupError(TaskFSError):
     pass
 
@@ -51,6 +55,20 @@ class TaskFSCommandError(TaskFSError):
         self.tool = tool
         self.returncode = returncode
         super().__init__('TaskFS command failed: ' + tool + ' exit=' + str(returncode))
+
+
+def trusted_error_chain(error):
+    """Bounded infrastructure diagnostics; never echo arbitrary OS messages."""
+    result = []
+    while error is not None and len(result) < 6:
+        item = {'type': type(error).__name__, 'errno': getattr(error, 'errno', None)}
+        if isinstance(error, TaskFSError):
+            item['message'] = str(error)[:240]
+        if isinstance(error, TaskFSCommandError):
+            item.update(tool=error.tool, returncode=error.returncode)
+        result.append(item)
+        error = error.__cause__
+    return result
 
 
 def require(value, message):
@@ -366,9 +384,10 @@ class TaskFilesystem:
         if self.device is not None:
             require(self.device == device and self._state['loop_rdev'] == block.st_rdev,
                     'Active taskFS loop identity changed')
-        require(_call('blkid', '-p', '-s', 'UUID', '-o', 'value', device,
-                      timeout=timeout) == self.filesystem_uuid,
-                'Active taskFS filesystem UUID changed')
+        actual_uuid = _call('blkid', '-p', '-s', 'UUID', '-o', 'value', device,
+                            timeout=timeout)
+        if actual_uuid != self.filesystem_uuid:
+            raise TaskFSUUIDMismatch('Active taskFS filesystem UUID changed')
         return device, block.st_rdev
 
     def _wait_for_detach(self, device, *, timeout=5):
@@ -388,11 +407,13 @@ class TaskFilesystem:
             require(len(rows) == 1, 'TaskFS association changed after detach')
             try:
                 self._verify_loop_mapping(rows[0], info, device, timeout=remaining())
-            except TaskFSCommandError as error:
+            except (TaskFSCommandError, TaskFSUUIDMismatch) as error:
                 # The old row can vanish between losetup and blkid. Only the
-                # expected unconfigured-device result permits one fresh check
-                # of our exact image and the original association's absence.
-                if error.tool != 'blkid' or error.returncode != 2:
+                # expected unconfigured-device result or a new UUID on that
+                # released number permits one fresh check of our exact image
+                # and its association's absence. Never touch the reused loop.
+                if isinstance(error, TaskFSCommandError) and (
+                        error.tool != 'blkid' or error.returncode != 2):
                     raise
                 self._image()
                 if self._associated(timeout=remaining()):
@@ -597,5 +618,6 @@ if __name__ == '__main__':
         raise SystemExit(75)
     except Exception as error:
         print(json.dumps({'ready': False, 'error': 'infrastructure', 'type': type(error).__name__}), flush=True)
-        print(json.dumps({'taskfs_error': 'infrastructure', 'type': type(error).__name__}), file=sys.stderr, flush=True)
+        print(json.dumps({'taskfs_error': 'infrastructure', 'type': type(error).__name__,
+                          'causes': trusted_error_chain(error)}), file=sys.stderr, flush=True)
         raise SystemExit(70)

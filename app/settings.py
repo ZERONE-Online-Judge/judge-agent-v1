@@ -19,6 +19,7 @@ class Settings:
     agent_version: str = "0.4.0"
     taskfs_bytes: int = 4 * 1024**3
     taskfs_inodes: int = 65536
+    native_taskfs_reuse: bool = os.getenv("JUDGE_NATIVE_TASKFS_REUSE", "false").lower() == "true"
     editor_runtime_image: str = os.getenv("JUDGE_EDITOR_RUNTIME_IMAGE", "zoj-editor-runtime:catalog-" + CATALOG_DIGEST[:24])
     editor_renderer_image: str = os.getenv("JUDGE_EDITOR_RENDERER_IMAGE", "zoj-editor-renderer:catalog-" + CATALOG_DIGEST[:24])
     poll_interval_seconds: float = float(os.getenv("JUDGE_POLL_INTERVAL_SECONDS", "1"))

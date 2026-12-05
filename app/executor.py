@@ -32,7 +32,8 @@ from app.memory_pool import MemoryPool, physical_budget_mib, check_healthy, quar
 from app.workspace_registry import WorkspaceRegistry
 from app.taskfs import TaskFilesystem, TaskFSError, TaskFSCapacityError, TaskFSCleanupError
 from app.taskfs_native import stage_tree, export_compiler_artifacts, CompilerArtifactLimit, native_shm_bytes
-from contextlib import nullcontext
+from app.native_taskfs_pool import NativeTaskFSPool
+from contextlib import ExitStack, nullcontext
 from app.runtime_policy import (JAVA, JAVAC, PYTHON, jvm_heap_mb, with_runtime_limits,
     compilation_plan, prepare_compiler_files, execution_environment, compiler_artifact_allowed, python_bytecode_ready, compiler_workspace)
 from app.judge_catalog import CATALOG_ID, CATALOG_DIGEST, TIME, MEMORY, assert_assignment_profile, profile_for_language, runtime_profile_id
@@ -407,6 +408,30 @@ class JudgeExecutor:
         return self._execution_result("runtime_error", completed.stderr[-4000:] or completed.stdout[-4000:], completed=completed)
 
     def _run_testcases(
+        self,
+        command: list[str],
+        job_dir: Path,
+        job: dict,
+        testcases: list[dict],
+        source_hash: str,
+        progress: ProgressCallback | None = None,
+        case_progress=None,
+    ) -> ExecutionResult:
+        if not (getattr(settings, "native_taskfs_reuse", False) and self.sandbox_mode == "isolate"):
+            return self._run_testcases_impl(command, job_dir, job, testcases, source_hash,
+                                            progress, case_progress)
+        # The compiler and checker builder retain their original fresh arenas.
+        # Only this job's runtime invocations may share a finite backing disk;
+        # each still gets a fresh directory, shm, Isolate and measured limits.
+        runner = copy.copy(self)
+        with NativeTaskFSPool(self.work_root / ".taskfs",
+                             max_arenas=min(2, self.testcase_parallelism, max(1, len(testcases))),
+                             cancelled=getattr(self, "_cancelled", None)) as pool:
+            runner._native_taskfs_pool = pool
+            return runner._run_testcases_impl(command, job_dir, job, testcases, source_hash,
+                                             progress, case_progress)
+
+    def _run_testcases_impl(
         self,
         command: list[str],
         job_dir: Path,
@@ -1364,9 +1389,16 @@ class JudgeExecutor:
         arena = None
         preserve = False
         plan = getattr(self, "_compiler_plan", None)
+        pool = getattr(self, "_native_taskfs_pool", None) if plan is None else None
+        lease = pool.lease() if pool is not None else None
+        leased = False
         try:
-            arena = TaskFilesystem.create(self.work_root / ".taskfs",
-                extra_reserved_bytes=4*1024**3 if plan is not None else 1024**3)
+            if lease is not None:
+                arena = lease.__enter__()
+                leased = True
+            else:
+                arena = TaskFilesystem.create(self.work_root / ".taskfs",
+                    extra_reserved_bytes=4*1024**3 if plan is not None else 1024**3)
             arena.mount_shm(native_shm_bytes())
             mount_root.mkdir(parents=True, exist_ok=True)
             immutable = (Path("/opt/zoj/toolchains"), Path("/usr/local/lib/zoj-jdk"),
@@ -1401,7 +1433,9 @@ class JudgeExecutor:
             quarantine("native_taskfs_infrastructure: " + type(error).__name__)
             raise WorkerUnhealthyError("Native taskFS identity or setup is unconfirmed") from error
         finally:
-            if arena is not None and not preserve:
+            if leased:
+                lease.__exit__(*sys.exc_info())
+            elif arena is not None and not preserve:
                 try:
                     arena.close()
                 except TaskFSCleanupError as error:
@@ -1437,15 +1471,21 @@ class JudgeExecutor:
         cwd.mkdir(parents=True, exist_ok=True)
         mount_root.mkdir(parents=True, exist_ok=True)
 
-        meta_dir = tempfile.TemporaryDirectory(prefix="zoj-isolate-meta-")
-        meta_path = Path(meta_dir.name) / "meta.txt"
-        stdin_file = tempfile.TemporaryFile()
-        stdout_file = tempfile.TemporaryFile(dir=arena.streams)
-        stderr_file = tempfile.TemporaryFile(dir=arena.streams)
-        stdin_file.write(stdin.encode("utf-8", errors="surrogateescape"))
-        stdin_file.seek(0)
+        meta_dir = None
+        stdin_file = stdout_file = stderr_file = None
+        isolate_attempted = False
         started_at = time.monotonic()
+        if hasattr(arena, "actor_cleanup_confirmed"):
+            arena.actor_cleanup_confirmed = False
         try:
+            meta_dir = tempfile.TemporaryDirectory(prefix="zoj-isolate-meta-")
+            meta_path = Path(meta_dir.name) / "meta.txt"
+            stdin_file = tempfile.TemporaryFile()
+            stdout_file = tempfile.TemporaryFile(dir=arena.streams)
+            stderr_file = tempfile.TemporaryFile(dir=arena.streams)
+            stdin_file.write(stdin.encode("utf-8", errors="surrogateescape"))
+            stdin_file.seek(0)
+            isolate_attempted = True
             init = self._run_interruptible_isolate(
                 ["/usr/bin/isolate", "--cg", f"--box-id={box_id}", "--init"],
                 text=True,
@@ -1567,12 +1607,19 @@ class JudgeExecutor:
             return completed
         finally:
             try:
-                cleanup_isolate_box(box_id)
+                if isolate_attempted:
+                    cleanup_isolate_box(box_id)
             finally:
-                stdin_file.close()
-                stdout_file.close()
-                stderr_file.close()
-                meta_dir.cleanup()
+                # Attempt every close even if setup or another close failed.
+                # A pooled disk cannot be returned with a forgotten open inode.
+                with ExitStack() as resources:
+                    if meta_dir is not None:
+                        resources.callback(meta_dir.cleanup)
+                    for stream in (stderr_file, stdout_file, stdin_file):
+                        if stream is not None:
+                            resources.callback(stream.close)
+            if hasattr(arena, "actor_cleanup_confirmed"):
+                arena.actor_cleanup_confirmed = True
 
     def _next_isolate_box_id(self) -> int:
         count = max(1, settings.isolate_box_id_count)

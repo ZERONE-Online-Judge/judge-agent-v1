@@ -1,7 +1,8 @@
 {
   "canonical_source": "judge-agent-v1/app/taskfs.py",
-  "sha256": "a5e603d163e6b75d3624d62836d6f0983bfcd167a2cc34ec8dbbec20f4c79bd3",
+  "sha256": "e13ee3325de569a8ae2de27a7afecf791b85e3a9486993191fd1ef691c34db28",
   "shared_semantics": "Per-invocation finite disk4GiB/inodes65536; separate existing RAM tmp128MiB/shm64MiB; strict owned Docker/loop cleanup",
   "base_engine_revision": "ff733869dd70c1b2d67a85a71addf329ad532f79",
-  "delta": "Confirm lazy loop detach within one five-second deadline; accept blkid unconfigured only after fresh exact-image association absence"
+  "delta": "Confirm post-own-detach UUID reuse only after fresh exact-image association absence within the original deadline; retain bounded trusted helper causes",
+  "previous_engine_revision": "767c6c39fccfe22abb6cca7e7a6368a759101725"
 }

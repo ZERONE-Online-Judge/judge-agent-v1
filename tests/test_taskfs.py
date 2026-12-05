@@ -713,7 +713,7 @@ def test_detach_probe_unconfigured_requires_fresh_absence(tmp_path, monkeypatch,
     assert arena.image.exists()  # Only close, after confirmed absence, may unlink.
 
 
-@pytest.mark.parametrize('failure', ['uuid', 'timeout', 'oserror', 'other-exit', 'foreign', 'backing'])
+@pytest.mark.parametrize('failure', ['timeout', 'oserror', 'other-exit', 'foreign', 'backing'])
 def test_detach_probe_failure_never_masks_identity_or_other_errors(tmp_path, monkeypatch, failure):
     arena = _cleanup_model(tmp_path, monkeypatch)
     mapping = arena._associated()[0];reads={'count':0};images={'count':0}
@@ -740,3 +740,57 @@ def test_detach_probe_failure_never_masks_identity_or_other_errors(tmp_path, mon
         arena._wait_for_detach('/dev/loop8')
     assert reads['count'] == (2 if failure == 'foreign' else 1)
     assert arena.image.exists() and arena.state_path.exists()
+
+
+def test_post_detach_uuid_reuse_succeeds_only_after_fresh_own_absence(tmp_path, monkeypatch):
+    arena=_cleanup_model(tmp_path,monkeypatch);mapping=arena._associated()[0]
+    reads=[];calls=[];foreign_uuid=str(uuid4())
+    def associated(**kwargs):
+        reads.append(kwargs['timeout']);return [mapping]if len(reads)==1 else []
+    monkeypatch.setattr(arena,'_associated',associated)
+    def command(name,*args,**kwargs):
+        calls.append((name,args));assert name=='blkid';return foreign_uuid
+    monkeypatch.setattr(taskfs,'_call',command)
+    arena._wait_for_detach('/dev/loop8')
+    assert len(reads)==2 and reads[1]<=reads[0]and arena.image.exists()
+    assert calls==[('blkid',('-p','-s','UUID','-o','value','/dev/loop8'))]
+
+
+def test_pre_detach_uuid_mismatch_remains_typed_and_fatal(tmp_path,monkeypatch):
+    arena=_cleanup_model(tmp_path,monkeypatch);mapping=arena._associated()[0]
+    monkeypatch.setattr(taskfs,'_call',lambda *a,**k:str(uuid4()))
+    with pytest.raises(taskfs.TaskFSUUIDMismatch):
+        arena._verify_loop_mapping(mapping,arena._image())
+    assert arena.image.exists()
+
+
+def test_uuid_reuse_with_own_association_remaining_is_fatal(tmp_path,monkeypatch):
+    arena=_cleanup_model(tmp_path,monkeypatch);reads=[]
+    original=arena._associated
+    monkeypatch.setattr(arena,'_associated',lambda **kw:reads.append(kw)or original())
+    monkeypatch.setattr(taskfs,'_call',lambda *a,**k:str(uuid4()))
+    with pytest.raises(taskfs.TaskFSUUIDMismatch):arena._wait_for_detach('/dev/loop8')
+    assert len(reads)==2 and arena.image.exists()
+
+
+def test_trusted_error_chain_excludes_os_paths_and_bounds_messages():
+    lower=OSError(5,'DO_NOT_ECHO_PRIVATE_PATH_OR_TOKEN')
+    outer=taskfs.TaskFSCleanupError('x'*400);outer.__cause__=lower
+    result=taskfs.trusted_error_chain(outer)
+    assert result[0]['message']=='x'*240
+    assert result[1]=={'type':'OSError','errno':5}
+    assert 'DO_NOT_ECHO'not in json.dumps(result)
+
+
+def test_helper_cli_retains_trusted_chain_without_raw_token(tmp_path):
+    import subprocess,sys
+    env={**os.environ,'PYTHONPATH':str(Path(taskfs.__file__).resolve().parents[1])}
+    run=subprocess.run([sys.executable,'-m','app.taskfs','close','--root',str(tmp_path),
+                        '--token','DO_NOT_ECHO/private-token','--extra-reserved-bytes',str(1024**3)],
+                       capture_output=True,text=True,env=env,timeout=5)
+    assert run.returncode==70
+    diagnostic=json.loads(run.stderr)
+    assert diagnostic['taskfs_error']=='infrastructure'
+    assert diagnostic['causes'][0]['type']=='TaskFSIdentityError'
+    assert diagnostic['causes'][0]['message']=='Invalid taskFS token'
+    assert 'DO_NOT_ECHO'not in run.stderr+run.stdout
