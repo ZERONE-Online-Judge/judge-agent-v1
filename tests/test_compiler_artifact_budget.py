@@ -9,17 +9,19 @@ import stat
 import pytest
 
 from app.editor_protocol import compiler_artifact_allowed, compiler_artifact_budget, validate_result
+from app.judge_catalog import profile_for_language
 
 
 def functions():
     tree = ast.parse((Path(__file__).resolve().parents[1] / 'editor-runtime/execute.py').read_text())
     names = {'ArtifactBudgetError', 'execution_directory', 'artifact_directory', 'artifact_root',
-             'artifact_parts', 'artifact_bytes', 'artifact_candidates', 'set_execution_ownership',
+             'artifact_parts', 'artifact_bytes', 'artifact_subdirectory', 'artifact_candidates', 'set_execution_ownership',
+             'prepare_standard_stream', 'prepare_interactive_streams',
              'collect_artifacts', 'retain_artifacts', 'encoded'}
     body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
     namespace = {'base64': base64, 'stat': stat, 'os': os, 'errno': errno, 'Path': Path,
                  'compiler_artifact_allowed': compiler_artifact_allowed,
-                 'compiler_artifact_budget': compiler_artifact_budget}
+                 'compiler_artifact_budget': compiler_artifact_budget, 'profile_for_language': profile_for_language}
     exec(compile(ast.Module(body=body, type_ignores=[]), '<actual-supervisor-functions>', 'exec'), namespace)
     return namespace
 
@@ -343,3 +345,209 @@ def test_unexportable_deep_directory_is_rejected_before_queueing(tmp_path):
     assert components[-1] not in proxy.opened
     assert set(os.listdir('/proc/self/fd')) == descriptors_before
     validate_result(value, limits('java21'))
+
+
+@pytest.mark.parametrize(('language', 'artifact'), [
+    ('kotlin', 'program.jar'), ('kotlin24', 'program.jar'),
+    ('cpp17', 'program'), ('go', 'program'), ('csharp', 'published/Main.dll'),
+])
+def test_unrelated_jansi_sdk_metadata_does_not_reject_valid_artifact(tmp_path, language, artifact):
+    metadata = tmp_path / '?' / '.hawtjni' / 'jansi'
+    metadata.mkdir(parents=True)
+    (metadata / 'sdk-cache').write_bytes(b'unrelated compiler metadata')
+    output = tmp_path / artifact
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(b'exact compiler artifact bytes')
+    value = functions()['retain_artifacts'](result(), tmp_path, limits(language))
+    assert value['status'] == 'ok'
+    assert value['artifacts'] == {artifact: base64.b64encode(b'exact compiler artifact bytes').decode()}
+    validate_result(value, limits(language))
+
+
+@pytest.mark.parametrize(('language', 'artifact'), [('java21', 'pkg/Main.class'), ('typescript', 'pkg/Main.js')])
+def test_nested_artifacts_skip_hidden_sdk_subtrees(tmp_path, language, artifact):
+    hidden = tmp_path / '?' / '.hawtjni' / 'jansi'
+    hidden.mkdir(parents=True)
+    (hidden / 'metadata').write_bytes(b'unrelated SDK data')
+    (tmp_path / artifact).parent.mkdir(parents=True)
+    (tmp_path / artifact).write_bytes(b'public nested compiler output')
+    value = functions()['retain_artifacts'](result(), tmp_path, limits(language))
+    assert value['status'] == 'ok'
+    assert value['artifacts'] == {artifact: base64.b64encode(b'public nested compiler output').decode()}
+    validate_result(value, limits(language))
+
+
+@pytest.mark.parametrize(('language', 'artifact'), [
+    ('kotlin', 'program.jar'), ('go', 'program'), ('csharp', 'published/Main.dll'),
+])
+def test_flat_and_published_outputs_never_open_unrelated_directories(tmp_path, language, artifact):
+    for name in ['?', 'obj', 'bin', '.go-cache']:
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / 'unused').write_bytes(b'unrelated')
+    output = tmp_path / artifact
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(b'public artifact')
+    class NoMetadataReads(OSProxy):
+        def open(self, name, *args, **kwargs):
+            assert name not in {'?', 'obj', 'bin', '.go-cache'}
+            return os.open(name, *args, **kwargs)
+    namespace = functions()
+    namespace['os'] = NoMetadataReads()
+    value = namespace['retain_artifacts'](result(), tmp_path, limits(language))
+    assert value['status'] == 'ok'
+    assert value['artifacts'] == {artifact: base64.b64encode(b'public artifact').decode()}
+    validate_result(value, limits(language))
+
+
+@pytest.mark.parametrize(('language', 'artifact'), [
+    ('kotlin', 'program.jar'), ('csharp', 'published/Main.dll'),
+    ('java21', 'pkg/Main.class'), ('typescript', 'pkg/Main.js'),
+])
+def test_actual_compiler_artifact_symlinks_still_reject(tmp_path, language, artifact):
+    private = tmp_path / 'private-input'
+    private.write_bytes(b'must not be exported')
+    output = tmp_path / artifact
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.symlink_to(private)
+    value = functions()['retain_artifacts'](result(), tmp_path, limits(language))
+    assert value['status'] == 'output-limit' and value['artifacts'] == {}
+    validate_result(value, limits(language))
+
+
+def test_published_directory_symlink_cannot_hide_private_artifacts(tmp_path):
+    private = tmp_path / 'private'
+    private.mkdir()
+    (private / 'Main.dll').write_bytes(b'private actor artifact')
+    (tmp_path / 'published').symlink_to(private, target_is_directory=True)
+    value = functions()['retain_artifacts'](result(), tmp_path, limits('csharp'))
+    assert value['status'] == 'output-limit' and value['artifacts'] == {}
+    validate_result(value, limits('csharp'))
+
+
+@pytest.mark.parametrize(('language', 'artifact'), [('java21', '.private.class'), ('typescript', 'bad\x01.js')])
+def test_actual_unsafe_artifact_paths_still_reject(tmp_path, language, artifact):
+    (tmp_path / artifact).write_bytes(b'unsafe output name')
+    value = functions()['retain_artifacts'](result(), tmp_path, limits(language))
+    assert value['status'] == 'output-limit' and value['artifacts'] == {}
+    validate_result(value, limits(language))
+
+
+@pytest.mark.parametrize('uid', [1000, 1001])
+def test_regular_standard_stream_is_private_before_role_ownership(tmp_path, uid):
+    target = tmp_path / 'role.log'
+    class Permissions(OSProxy):
+        calls = []
+        def fchmod(self, descriptor, mode):
+            self.calls.append(('mode', mode))
+            os.fchmod(descriptor, mode)
+        def fchown(self, descriptor, owner, group):
+            self.calls.append(('owner', owner, group))
+            assert stat.S_IMODE(os.fstat(descriptor).st_mode) == 0o600
+    namespace = functions()
+    proxy = Permissions()
+    namespace['os'] = proxy
+    with target.open('wb') as output:
+        os.fchmod(output.fileno(), 0o644)
+        namespace['prepare_standard_stream'](output.fileno(), uid)
+        assert stat.S_IMODE(os.fstat(output.fileno()).st_mode) == 0o600
+    assert proxy.calls == [('mode', 0o600), ('owner', uid, uid)]
+
+
+def test_anonymous_pipe_mode_allows_standard_path_reopen_without_chown():
+    class NoOwnershipChanges(OSProxy):
+        def fchown(self, *_):
+            raise AssertionError('Anonymous pipe ownership must stay with its creator')
+    namespace = functions()
+    namespace['os'] = NoOwnershipChanges()
+    read_fd, write_fd = os.pipe()
+    before = os.fstat(read_fd)
+    try:
+        namespace['prepare_standard_stream'](read_fd)
+        namespace['prepare_standard_stream'](write_fd)
+        after = os.fstat(write_fd)
+        assert stat.S_IMODE(after.st_mode) == 0o666
+        assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+        reopened_write = os.open('/proc/self/fd/' + str(write_fd), os.O_WRONLY)
+        reopened_read = os.open('/proc/self/fd/' + str(read_fd), os.O_RDONLY)
+        try:
+            os.write(reopened_write, b'standard pipe bytes')
+            assert os.read(reopened_read, 19) == b'standard pipe bytes'
+        finally:
+            os.close(reopened_write)
+            os.close(reopened_read)
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_interactive_logs_remain_private_and_pipes_keep_creator_ownership(tmp_path):
+    actor = tmp_path / 'actor.log'
+    candidate = tmp_path / 'candidate.log'
+    class RoleOwnership(OSProxy):
+        owners = {}
+        def fchown(self, descriptor, uid, gid):
+            self.owners[os.fstat(descriptor).st_ino] = (uid, gid)
+    namespace = functions()
+    proxy = RoleOwnership()
+    namespace['os'] = proxy
+    with actor.open('wb') as actor_log, candidate.open('wb') as candidate_log:
+        descriptors = namespace['prepare_interactive_streams'](actor_log, candidate_log)
+        try:
+            assert len(descriptors) == 4
+            assert proxy.owners == {actor.stat().st_ino: (1001, 1001), candidate.stat().st_ino: (1000, 1000)}
+            assert stat.S_IMODE(actor.stat().st_mode) == stat.S_IMODE(candidate.stat().st_mode) == 0o600
+            for descriptor in descriptors:
+                info = os.fstat(descriptor)
+                assert stat.S_ISFIFO(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o666
+                assert info.st_uid == os.geteuid()
+                assert info.st_ino not in proxy.owners
+        finally:
+            for descriptor in descriptors:
+                os.close(descriptor)
+
+
+def test_output_preparation_does_not_change_input_config_or_metrics(tmp_path):
+    input_file = tmp_path / '.input'
+    config_file = tmp_path / '.editor-job.json'
+    metrics = tmp_path / '.solution-metrics'
+    for path, mode in [(input_file, 0o444), (config_file, 0o600), (metrics, 0o600)]:
+        path.write_bytes(b'private or readonly data')
+        path.chmod(mode)
+    before = {path: (path.stat().st_mode, path.stat().st_uid, path.stat().st_gid, path.read_bytes())
+              for path in [input_file, config_file, metrics]}
+    class Owner(OSProxy):
+        def fchown(self, *_):
+            pass
+    namespace = functions()
+    namespace['os'] = Owner()
+    with (tmp_path / 'stdout').open('wb') as stdout, (tmp_path / 'stderr').open('wb') as stderr:
+        namespace['prepare_standard_stream'](stdout.fileno(), 1000)
+        namespace['prepare_standard_stream'](stderr.fileno(), 1000)
+    after = {path: (path.stat().st_mode, path.stat().st_uid, path.stat().st_gid, path.read_bytes()) for path in before}
+    assert after == before
+
+
+def test_failed_interactive_pipe_preparation_closes_all_created_descriptors(tmp_path):
+    class BrokenPipe(OSProxy):
+        created = []
+        def fchown(self, *_):
+            pass
+        def pipe(self):
+            pair = os.pipe()
+            self.created.extend(pair)
+            return pair
+        def fchmod(self, descriptor, mode):
+            if stat.S_ISFIFO(os.fstat(descriptor).st_mode):
+                raise OSError('synthetic pipe setup failure')
+            os.fchmod(descriptor, mode)
+    namespace = functions()
+    proxy = BrokenPipe()
+    namespace['os'] = proxy
+    with (tmp_path / 'actor.log').open('wb') as actor, (tmp_path / 'candidate.log').open('wb') as candidate:
+        with pytest.raises(OSError, match='synthetic pipe setup failure'):
+            namespace['prepare_interactive_streams'](actor, candidate)
+    assert len(proxy.created) == 4
+    for descriptor in proxy.created:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from app.judge_catalog import assert_assignment_profile, bundle_profile, TOOLS
+from app.judge_catalog import assert_assignment_profile, bundle_profile, profile_for_language, TOOLS
 from app.runtime_policy import python_bytecode_ready, python_compilation_source, assert_supervisor_profile
 from app.execution_protocol import config as validate_config, compiler_artifact_allowed, compiler_artifact_budget
 
@@ -99,6 +99,20 @@ def artifact_bytes(root_fd, relative, limit, remaining, optional=False):
             os.close(directory)
 
 
+def artifact_subdirectory(language, relative):
+    kind = profile_for_language(language)['artifact']
+    if kind not in {'classes', 'javascript', 'directory'}:
+        return False
+    if kind == 'directory' and relative != 'published' and not relative.startswith('published/'):
+        return False
+    # Hidden SDK/cache trees cannot produce representable wire artifacts.
+    # In particular Kotlin/Jansi and Go metadata are not compiler outputs.
+    if any(part.startswith('.') for part in relative.split('/')):
+        return False
+    artifact_parts(relative)
+    return True
+
+
 def artifact_candidates(root_fd, language):
     pending = [()]
     while pending:
@@ -109,9 +123,13 @@ def artifact_candidates(root_fd, language):
                 for entry in entries:
                     relative = '/'.join((*parts, entry.name))
                     if entry.is_dir(follow_symlinks=False):
-                        # Every queued path must fit the existing wire path
-                        # contract; never accumulate unexportable deep tuples.
-                        pending.append(tuple(artifact_parts(relative)))
+                        # Prune paths impossible under the unchanged compiler
+                        # allowlist before validating/queueing directories.
+                        if artifact_subdirectory(language, relative):
+                            pending.append(tuple(artifact_parts(relative)))
+                    elif (relative == 'published' and entry.is_symlink()
+                          and profile_for_language(language)['artifact'] == 'directory'):
+                        raise ArtifactBudgetError('Unsupported compiler artifact directory')
                     elif compiler_artifact_allowed(language, relative):
                         yield relative
         finally:
@@ -125,6 +143,37 @@ def set_execution_ownership(directory, uid):
         os.chown(file, uid, uid, follow_symlinks=False)
     directory.chmod(0o700)
     os.chown(directory, uid, uid, follow_symlinks=False)
+
+
+def prepare_standard_stream(descriptor, uid=None):
+    info = os.fstat(descriptor)
+    if stat.S_ISFIFO(info.st_mode):
+        # Anonymous inherited pipes have no shared filesystem pathname. Both
+        # roles must be able to reopen their own /dev/stdin and /dev/stdout.
+        os.fchmod(descriptor, 0o666)
+    elif stat.S_ISREG(info.st_mode) and uid is not None:
+        # Named logs must stay private to their role, not world-readable.
+        # Restrict permissions before transferring ownership away from root.
+        os.fchmod(descriptor, 0o600)
+        os.fchown(descriptor, uid, uid)
+    else:
+        raise RuntimeError('Unsupported standard stream descriptor or owner')
+
+
+def prepare_interactive_streams(interactor_log, candidate_log):
+    prepare_standard_stream(interactor_log.fileno(), 1001)
+    prepare_standard_stream(candidate_log.fileno(), 1000)
+    descriptors = []
+    try:
+        descriptors.extend(os.pipe())
+        descriptors.extend(os.pipe())
+        for descriptor in descriptors:
+            prepare_standard_stream(descriptor)
+        return tuple(descriptors)
+    except BaseException:
+        for descriptor in descriptors:
+            os.close(descriptor)
+        raise
 
 
 def collect_artifacts(run_dir, language, export_files):
@@ -322,8 +371,7 @@ if config.get("interactive"):
     error_path = root / ".stderr"
     interactor_log = interactor_log_path.open("wb")
     candidate_log = error_path.open("wb")
-    read_a, write_a = os.pipe()
-    read_b, write_b = os.pipe()
+    read_a, write_a, read_b, write_b = prepare_interactive_streams(interactor_log, candidate_log)
     actor_evidence, evidence = root / ".actor-metrics", root / ".solution-metrics"
     actor = subprocess.Popen(command(1001, max(10000, cpu_ms * 5), output_bytes, actor_evidence, config["interactor_command"]), stdin=read_a, stdout=write_b, stderr=interactor_log,
         cwd=interactor_dir, env=env, start_new_session=True)
@@ -345,6 +393,8 @@ else:
     input_path = root / ".input"
     stdout_path, error_path = root / ".output", root / ".stderr"
     with input_path.open("rb") as input_stream, stdout_path.open("wb") as output_stream, error_path.open("wb") as error_stream:
+        prepare_standard_stream(output_stream.fileno(), 1000)
+        prepare_standard_stream(error_stream.fileno(), 1000)
         evidence = root / ".solution-metrics"
         proc = subprocess.Popen(command(1000, cpu_ms, output_bytes, evidence, config["command"], open_files), stdin=input_stream, stdout=output_stream, stderr=error_stream,
             env=env, cwd=run_dir, start_new_session=True)
