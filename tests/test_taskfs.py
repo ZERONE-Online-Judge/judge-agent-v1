@@ -293,7 +293,7 @@ def _cleanup_model(tmp_path, monkeypatch):
     mapping={'name':'/dev/loop8','back-file':str(arena.image),'back-ino':image.st_ino,
              'back-maj:min':f'{os.major(image.st_dev)}:{os.minor(image.st_dev)}'}
     monkeypatch.setattr(arena,'_image',lambda:image)
-    monkeypatch.setattr(arena,'_associated',lambda:[mapping])
+    monkeypatch.setattr(arena,'_associated',lambda **kwargs:[mapping])
     original_stat=Path.stat
     monkeypatch.setattr(Path,'stat',lambda path,*a,**k:
         SimpleNamespace(st_mode=stat.S_IFBLK,st_rdev=os.makedev(7,8))
@@ -310,7 +310,7 @@ def test_alias_cleanup_refuses_foreign_identity_before_destructive_tools(tmp_pat
     if mutation=='token':mapping['back-file']='/task-'+'b'*32+'/backing.ext4'
     elif mutation=='inode':mapping['back-ino']+=1
     elif mutation=='device':mapping['back-maj:min']='255:255'
-    monkeypatch.setattr(arena,'_associated',lambda:[mapping])
+    monkeypatch.setattr(arena,'_associated',lambda **kwargs:[mapping])
     monkeypatch.setattr(arena,'_mount',lambda:pytest.fail('Invalid association reached mount inspection'))
     calls=[]
     def command(name,*args,**kwargs):
@@ -330,7 +330,7 @@ def test_fresh_namespace_alias_recovers_unreceipted_loop_with_uuid_probe(tmp_pat
     image=arena.image.stat();attached={'value':True};calls=[]
     mapping={'name':'/dev/loop8','back-file':'/'+arena.folder.name+'/backing.ext4',
              'back-ino':image.st_ino,'back-maj:min':f'{os.major(image.st_dev)}:{os.minor(image.st_dev)}'}
-    monkeypatch.setattr(arena,'_associated',lambda:[mapping] if attached['value'] else [])
+    monkeypatch.setattr(arena,'_associated',lambda **kwargs:[mapping] if attached['value'] else [])
     monkeypatch.setattr(arena,'_mount',lambda:None)
     def command(name,*args,**kwargs):
         calls.append((name,args))
@@ -376,14 +376,18 @@ def test_failed_unmount_never_detaches_or_unlinks_backing(tmp_path, monkeypatch)
 
 
 def test_detach_zero_with_remaining_association_is_not_cleanup_success(tmp_path, monkeypatch):
+    clock = {'now': 0.0}
+    monkeypatch.setattr(taskfs.time, 'monotonic', lambda: clock['now'])
+    monkeypatch.setattr(taskfs.time, 'sleep', lambda delay: clock.update(now=clock['now'] + delay))
     arena = _cleanup_model(tmp_path,monkeypatch)
     monkeypatch.setattr(arena,'_mount',lambda:None)
     calls=[]
     monkeypatch.setattr(taskfs,'_call',lambda name,*args,**kwargs:
         calls.append((name,args)) or (arena.filesystem_uuid if name=='blkid' else ''))
     with pytest.raises(taskfs.TaskFSCleanupError):arena.close()
-    assert calls==[('blkid',('-p','-s','UUID','-o','value','/dev/loop8'))]*2+[
-        ('losetup',('--detach','/dev/loop8'))]
+    assert calls.count(('losetup', ('--detach', '/dev/loop8'))) == 1
+    assert all(name == 'blkid' or (name, args) == ('losetup', ('--detach', '/dev/loop8')) for name, args in calls)
+    assert clock['now'] == pytest.approx(5.0)
     assert arena.image.exists() and arena.state_path.exists()
 
 
@@ -427,7 +431,7 @@ def test_only_issued_exact_empty_creation_window_can_be_reclaimed(tmp_path, monk
             info=original_lstat(path)
             return root_owned(info) if path==arena.image else info
         monkeypatch.setattr(taskfs.os,'fstat',fstat);monkeypatch.setattr(Path,'lstat',lstat)
-        monkeypatch.setattr(arena,'_associated',lambda:[])
+        monkeypatch.setattr(arena,'_associated',lambda **kwargs:[])
         monkeypatch.setattr(arena,'_mount',lambda:None)
         monkeypatch.setattr(taskfs,'_call',lambda *a,**k:pytest.fail('No format/attach/detach is needed for this creation window'))
         if size:
@@ -608,3 +612,131 @@ def test_loop_find_attach_and_receipt_are_serialized_after_parallel_formats(tmp_
         assert all(a._state['stage']=='mounted' for a in arenas)
     finally:
         for arena in arenas:arena.close()
+
+
+def test_detach_waits_for_transient_same_identity_association(tmp_path, monkeypatch):
+    arena = _cleanup_model(tmp_path, monkeypatch)
+    mapping = arena._associated()[0]
+    detached = {'value': False, 'polls': 0}
+    monkeypatch.setattr(arena, '_mount', lambda: None)
+    def associated(**kwargs):
+        if detached['value']:
+            detached['polls'] += 1
+            if detached['polls'] >= 3:
+                return []
+        return [mapping]
+    monkeypatch.setattr(arena, '_associated', associated)
+    def command(name, *args, **kwargs):
+        if name == 'blkid':
+            return arena.filesystem_uuid
+        assert (name, args) == ('losetup', ('--detach', '/dev/loop8'))
+        detached['value'] = True
+        return ''
+    monkeypatch.setattr(taskfs, '_call', command)
+    arena.close()
+    assert detached['polls'] == 3
+    assert not arena.folder.exists()
+
+
+@pytest.mark.parametrize('mutation', ['loop', 'inode', 'path', 'uuid', 'backing'])
+def test_detach_wait_rejects_identity_drift_without_second_detach(tmp_path, monkeypatch, mutation):
+    arena = _cleanup_model(tmp_path, monkeypatch)
+    mapping = dict(arena._associated()[0]);detached = {'value': False};calls = []
+    original_image = arena._image
+    monkeypatch.setattr(arena, '_mount', lambda: None)
+    def image():
+        if detached['value'] and mutation == 'backing':
+            raise taskfs.TaskFSIdentityError('TaskFS backing image identity changed')
+        return original_image()
+    monkeypatch.setattr(arena, '_image', image)
+    def associated(**kwargs):
+        value = dict(mapping)
+        if detached['value']:
+            if mutation == 'loop':value['name'] = '/dev/loop9'
+            elif mutation == 'inode':value['back-ino'] += 1
+            elif mutation == 'path':value['back-file'] = '/task-' + 'b'*32 + '/backing.ext4'
+        return [value]
+    monkeypatch.setattr(arena, '_associated', associated)
+    def command(name, *args, **kwargs):
+        calls.append((name, args))
+        if name == 'blkid':
+            return str(uuid4()) if detached['value'] and mutation == 'uuid' else arena.filesystem_uuid
+        assert (name, args) == ('losetup', ('--detach', '/dev/loop8'))
+        detached['value'] = True
+        return ''
+    monkeypatch.setattr(taskfs, '_call', command)
+    with pytest.raises(taskfs.TaskFSCleanupError):arena.close()
+    assert calls.count(('losetup', ('--detach', '/dev/loop8'))) == 1
+    assert arena.image.exists() and arena.state_path.exists()
+
+
+def test_detach_poll_queries_share_one_deadline(tmp_path, monkeypatch):
+    arena = _cleanup_model(tmp_path, monkeypatch)
+    mapping = arena._associated()[0];clock = {'now': 0.0};timeouts = []
+    monkeypatch.setattr(taskfs.time, 'monotonic', lambda:clock['now'])
+    monkeypatch.setattr(taskfs.time, 'sleep', lambda delay:clock.update(now=clock['now']+delay))
+    def associated(**kwargs):
+        timeouts.append(kwargs['timeout']);clock['now'] += min(.2, kwargs['timeout'])
+        return [mapping]
+    monkeypatch.setattr(arena, '_associated', associated)
+    def command(name, *args, **kwargs):
+        assert name == 'blkid'
+        timeouts.append(kwargs['timeout']);clock['now'] += min(.2, kwargs['timeout'])
+        return arena.filesystem_uuid
+    monkeypatch.setattr(taskfs, '_call', command)
+    with pytest.raises(taskfs.TaskFSIdentityError, match='detach remains unconfirmed'):
+        arena._wait_for_detach('/dev/loop8', timeout=1)
+    assert timeouts == sorted(timeouts, reverse=True)
+    assert all(0 < value <= 1 for value in timeouts)
+    assert clock['now'] == pytest.approx(1)
+    assert arena.image.exists() and arena.state_path.exists()
+
+
+@pytest.mark.parametrize('absence', [True, False])
+def test_detach_probe_unconfigured_requires_fresh_absence(tmp_path, monkeypatch, absence):
+    arena = _cleanup_model(tmp_path, monkeypatch)
+    mapping = arena._associated()[0];reads = {'count':0};timeouts=[]
+    def associated(**kwargs):
+        reads['count'] += 1;timeouts.append(kwargs['timeout'])
+        return [] if absence and reads['count'] > 1 else [mapping]
+    monkeypatch.setattr(arena, '_associated', associated)
+    def command(name, *args, **kwargs):
+        assert name == 'blkid';timeouts.append(kwargs['timeout'])
+        raise taskfs.TaskFSCommandError('blkid', 2)
+    monkeypatch.setattr(taskfs, '_call', command)
+    if absence:arena._wait_for_detach('/dev/loop8')
+    else:
+        with pytest.raises(taskfs.TaskFSCommandError, match='blkid exit=2'):
+            arena._wait_for_detach('/dev/loop8')
+    assert reads['count'] == 2
+    assert timeouts == sorted(timeouts, reverse=True)
+    assert arena.image.exists()  # Only close, after confirmed absence, may unlink.
+
+
+@pytest.mark.parametrize('failure', ['uuid', 'timeout', 'oserror', 'other-exit', 'foreign', 'backing'])
+def test_detach_probe_failure_never_masks_identity_or_other_errors(tmp_path, monkeypatch, failure):
+    arena = _cleanup_model(tmp_path, monkeypatch)
+    mapping = arena._associated()[0];reads={'count':0};images={'count':0}
+    original_image=arena._image
+    def associated(**kwargs):
+        reads['count'] += 1
+        if reads['count'] == 1:return [mapping]
+        return [{**mapping,'name':'/dev/loop9'}] if failure == 'foreign' else []
+    monkeypatch.setattr(arena, '_associated', associated)
+    def image():
+        images['count'] += 1
+        if failure == 'backing' and images['count'] > 1:
+            raise taskfs.TaskFSIdentityError('TaskFS backing image identity changed')
+        return original_image()
+    monkeypatch.setattr(arena, '_image', image)
+    def command(name,*args,**kwargs):
+        assert name == 'blkid'
+        if failure == 'uuid':return str(uuid4())
+        if failure == 'timeout':raise taskfs.TaskFSError('TaskFS command timed out: blkid')
+        if failure == 'oserror':raise OSError('synthetic I/O failure')
+        raise taskfs.TaskFSCommandError('blkid', 1 if failure == 'other-exit' else 2)
+    monkeypatch.setattr(taskfs, '_call', command)
+    with pytest.raises((taskfs.TaskFSError,OSError)):
+        arena._wait_for_detach('/dev/loop8')
+    assert reads['count'] == (2 if failure == 'foreign' else 1)
+    assert arena.image.exists() and arena.state_path.exists()

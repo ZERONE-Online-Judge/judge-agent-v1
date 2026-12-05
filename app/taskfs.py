@@ -46,6 +46,13 @@ class TaskFSCapacityError(TaskFSError):
     pass
 
 
+class TaskFSCommandError(TaskFSError):
+    def __init__(self, tool, returncode):
+        self.tool = tool
+        self.returncode = returncode
+        super().__init__('TaskFS command failed: ' + tool + ' exit=' + str(returncode))
+
+
 def require(value, message):
     if not value:
         raise TaskFSIdentityError(message)
@@ -80,7 +87,7 @@ def _call(name, *arguments, timeout=15, missing=False):
     if missing and value.returncode == 1 and not value.stdout.strip() and not value.stderr.strip():
         return None
     if value.returncode:
-        raise TaskFSError('TaskFS command failed: ' + name + ' exit=' + str(value.returncode))
+        raise TaskFSCommandError(name, value.returncode)
     return value.stdout.strip()
 
 
@@ -337,8 +344,9 @@ class TaskFilesystem:
         require(self._state['image_identity'] == [info.st_dev, info.st_ino], 'TaskFS backing image identity changed')
         return info
 
-    def _associated(self):
-        value = _call('losetup', '--list', '--json', '--associated', self.image, '--output', LOOP_COLUMNS)
+    def _associated(self, *, timeout=15):
+        value = _call('losetup', '--list', '--json', '--associated', self.image,
+                      '--output', LOOP_COLUMNS, timeout=timeout)
         rows = json.loads(value).get('loopdevices')
         require(isinstance(rows, list) and len(rows) <= 1, 'Ambiguous taskFS loop associations')
         return rows
@@ -349,7 +357,7 @@ class TaskFilesystem:
         require(len(rows) == 1, 'TaskFS loop association is absent')
         return self._verify_loop_mapping(rows[0], info)
 
-    def _verify_loop_mapping(self, mapping, info, device=None):
+    def _verify_loop_mapping(self, mapping, info, device=None, *, timeout=15):
         device = device or mapping.get('name')
         require(isinstance(device, str) and LOOP.fullmatch(device), 'Invalid associated loop')
         verify_mapping(mapping, self.image, info.st_dev, info.st_ino, device)
@@ -358,9 +366,40 @@ class TaskFilesystem:
         if self.device is not None:
             require(self.device == device and self._state['loop_rdev'] == block.st_rdev,
                     'Active taskFS loop identity changed')
-        require(_call('blkid', '-p', '-s', 'UUID', '-o', 'value', device) == self.filesystem_uuid,
+        require(_call('blkid', '-p', '-s', 'UUID', '-o', 'value', device,
+                      timeout=timeout) == self.filesystem_uuid,
                 'Active taskFS filesystem UUID changed')
         return device, block.st_rdev
+
+    def _wait_for_detach(self, device, *, timeout=5):
+        # LOOP_CLR_FD may return success before the kernel's lazy destruction
+        # drops the association. Never unlink the backing file until absence
+        # is observed; a persistent or changed association remains an error.
+        deadline = time.monotonic() + timeout
+        def remaining():
+            value = deadline - time.monotonic()
+            require(value > 0, 'TaskFS loop detach remains unconfirmed')
+            return value
+        while True:
+            info = self._image()
+            rows = self._associated(timeout=remaining())
+            if not rows:
+                return
+            require(len(rows) == 1, 'TaskFS association changed after detach')
+            try:
+                self._verify_loop_mapping(rows[0], info, device, timeout=remaining())
+            except TaskFSCommandError as error:
+                # The old row can vanish between losetup and blkid. Only the
+                # expected unconfigured-device result permits one fresh check
+                # of our exact image and the original association's absence.
+                if error.tool != 'blkid' or error.returncode != 2:
+                    raise
+                self._image()
+                if self._associated(timeout=remaining()):
+                    raise
+                self._image()
+                return
+            time.sleep(min(0.05, remaining()))
 
     def _mount_at(self, path):
         raw = _call('findmnt', '--json', '--mountpoint', path,
@@ -475,7 +514,7 @@ class TaskFilesystem:
                 require(len(current) == 1, 'TaskFS association changed before detach')
                 self._verify_loop_mapping(current[0], info, mapping['name'])
                 _call('losetup', '--detach', mapping['name'])
-                require(not self._associated(), 'TaskFS loop detach remains unconfirmed')
+                self._wait_for_detach(mapping['name'])
             # Allocators read reservation metadata under this same gate. Keep
             # the final unlink/rmdir transaction invisible until it is done.
             # Never hold it while releasing the registry/path ownership lease.

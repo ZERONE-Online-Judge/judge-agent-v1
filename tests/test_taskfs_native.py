@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from app import executor as executor_module, memory_pool, main, runtime_policy, taskfs_native
+from app import executor as executor_module, memory_pool, main, runtime_policy, taskfs_native, taskfs as taskfs_native_taskfs
 from app.executor import JudgeExecutor
 from app.runtime_policy import compilation_plan
 from app.taskfs import TaskFSCapacityError, TaskFSCleanupError
@@ -137,13 +137,16 @@ def test_host_capacity_failure_never_reports_participant_verdict():
     memory_pool.check_healthy()
 
 
-def test_cleanup_quarantine_precedes_cpu_lease_release(simulated_taskfs,tmp_path,monkeypatch):
+def test_cleanup_quarantine_precedes_cpu_lease_release(simulated_taskfs,tmp_path,monkeypatch,capsys):
     executor=JudgeExecutor(tmp_path,sandbox_mode='isolate')
     monkeypatch.setattr(executor,'_run_isolate_box_in_arena',lambda *a,**k:subprocess.CompletedProcess(a[0],0,'',''))
     original=executor_module.TaskFilesystem.create
     def create(*a,**k):
         arena=original(*a,**k)
-        def fail():raise TaskFSCleanupError('synthetic busy taskFS')
+        def fail():
+            try:raise taskfs_native_taskfs.TaskFSIdentityError('TaskFS loop detach remains unconfirmed')
+            except taskfs_native_taskfs.TaskFSIdentityError as error:
+                raise TaskFSCleanupError('Exact taskFS cleanup could not be confirmed') from error
         arena.close=fail;return arena
     monkeypatch.setattr(executor_module.TaskFilesystem,'create',create)
     released=[]
@@ -158,6 +161,9 @@ def test_cleanup_quarantine_precedes_cpu_lease_release(simulated_taskfs,tmp_path
     with pytest.raises(memory_pool.WorkerUnhealthyError):
         executor._run_isolate_command(['fixture'],tmp_path,1,'',tmp_path,128)
     assert released==[True]
+    logged = capsys.readouterr().out
+    assert 'TaskFSIdentityError' in logged and 'TaskFS loop detach remains unconfirmed' in logged
+    assert str(tmp_path) not in logged
 
 
 def test_failed_startup_taskfs_recovery_prevents_registration(tmp_path,monkeypatch):

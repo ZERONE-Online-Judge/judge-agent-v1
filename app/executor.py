@@ -1405,6 +1405,20 @@ class JudgeExecutor:
                 try:
                     arena.close()
                 except TaskFSCleanupError as error:
+                    # main may observe the global unhealthy flag before it
+                    # harvests this future. Preserve the infrastructure cause
+                    # now, without recording paths or submission text.
+                    causes = []
+                    cause = error
+                    while cause is not None and len(causes) < 6:
+                        causes.append({"type": type(cause).__name__,
+                                       "errno": getattr(cause, "errno", None)})
+                        if isinstance(cause, TaskFSError):
+                            causes[-1]["message"] = str(cause)[:240]
+                        cause = cause.__cause__
+                    print("[judge-agent] native taskFS cleanup cause=" +
+                          json.dumps(causes, separators=(",", ":")),
+                          flush=True)
                     quarantine("native_taskfs_cleanup_unconfirmed")
                     raise WorkerUnhealthyError("Native taskFS cleanup is unconfirmed") from error
 
