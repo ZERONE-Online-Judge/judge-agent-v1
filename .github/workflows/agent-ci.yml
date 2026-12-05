@@ -27,5 +27,22 @@ jobs:
           catalog_tag="catalog-$(python -c 'from app.judge_catalog import CATALOG_DIGEST; print(CATALOG_DIGEST[:24])')"
           docker build -t "zoj-editor-runtime:$catalog_tag" editor-runtime
           docker build -t "zoj-editor-renderer:$catalog_tag" -f editor-runtime/Renderer.Dockerfile editor-runtime
+      - name: Verify serial workspace disk capacity
+        run: |
+          # A serial invocation reserves 4 GiB disk + 3 GiB trusted extra
+          # + 2 GiB recovery; require 12 GiB to retain 3 GiB of headroom.
+          docker_root="$(docker info --format '{{.DockerRootDir}}')"
+          for disk_path in "$docker_root" "$GITHUB_WORKSPACE"; do
+            available_kb=$(sudo -- /usr/bin/df --output=avail -k "$disk_path" | tail -1)
+            printf 'TaskFS disk preflight: %s available=%s KiB required=12582912 KiB\n' "$disk_path" "$available_kb"
+            test "$available_kb" -ge 12582912
+          done
       - name: Verify actual Editor execution and isolation
-        run: RUN_EDITOR_EXECUTOR_TESTS=1 python -m pytest -q tests/test_editor_executor.py
+        run: |
+          python_bin="$(command -v python)"
+          test -x "$python_bin"
+          # The trusted supervisor needs root in its own private mount namespace.
+          sudo -- /usr/bin/unshare --mount --propagation private \
+            /usr/bin/env RUN_EDITOR_EXECUTOR_TESTS=1 \
+            LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}" \
+            "$python_bin" -m pytest -q tests/test_editor_executor.py
