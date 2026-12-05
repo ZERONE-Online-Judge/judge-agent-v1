@@ -73,6 +73,36 @@ def test_only_compiler_artifacts_are_exported_without_copying_scratch(tmp_path,m
     with pytest.raises(CompilerArtifactLimit):export_compiler_artifacts(stage,target,plan)
 
 
+@pytest.mark.parametrize('language', ['python311','python313','python314','pypy3'])
+@pytest.mark.parametrize('filename', ['Main.py','checker.py'])
+def test_script_compiler_bytecode_roundtrip_survives_arena_cleanup(tmp_path,language,filename):
+    import py_compile
+    import shutil
+    from app.runtime_policy import python_bytecode_ready
+    stage=tmp_path/'finite-stage';stage.mkdir();target=tmp_path/'trusted-artifacts';target.mkdir()
+    source=b'import sys\nprint(sum(map(int, sys.stdin.buffer.read().split())))\n'
+    (stage/filename).write_bytes(source);(target/filename).write_bytes(source)
+    plan=compilation_plan(language,target,source_name=filename)
+    assert plan.artifact=='script'
+    # Make an actual local bytecode file to test transfer/lifetime only. The
+    # pinned per-language compiler itself remains an actual-runtime gate.
+    compiled=Path(py_compile.compile(str(stage/filename),doraise=True))
+    expected=compiled.read_bytes()
+    (compiled.parent/'unrelated.cpython-312.pyc').write_bytes(b'not the compiled source')
+    (stage/'scratch').write_bytes(b'not an artifact')
+    export_compiler_artifacts(stage,target,plan)
+    assert (target/compiled.relative_to(stage)).read_bytes()==expected
+    assert python_bytecode_ready(language,target,filename)
+    assert not (target/'__pycache__'/'unrelated.cpython-312.pyc').exists()
+    assert not (target/'scratch').exists()
+    shutil.rmtree(stage)
+    assert python_bytecode_ready(language,target,filename)
+    assert (target/filename).read_bytes()==source
+    stage.mkdir();(stage/'__pycache__').mkdir()
+    (stage/'__pycache__'/compiled.name).symlink_to(target/compiled.relative_to(tmp_path/'finite-stage'))
+    with pytest.raises(CompilerArtifactLimit):export_compiler_artifacts(stage,target,plan)
+
+
 def test_sparse_or_aggregate_compiler_exports_are_bounded_before_read(tmp_path,monkeypatch):
     stage=tmp_path/'stage';stage.mkdir();target=tmp_path/'target';target.mkdir()
     plan=compilation_plan('java17',target)

@@ -63,6 +63,27 @@ class Fixture(unittest.TestCase):
         self.assertEqual(current["policies"]["policy0"], before["policies"]["policy0"])
         self.assertEqual((self.state / "original.json").stat().st_mode & 0o777, 0o600)
 
+    def test_profile_and_hook_share_balanced_fixed_frequency_map(self):
+        import ast
+        profile = json.loads(Path(__file__).with_name('profiles').joinpath('pve01-epyc7452.json').read_text())
+        tree = ast.parse(Path(__file__).with_name('pve_hook.py').read_text())
+        hook_map = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == 'FIRST_CORE' for target in node.targets))
+        self.assertEqual(hook_map, MODULE.FIRST_CORES)
+        self.assertEqual(profile['vm_first_cores'], {str(k):v for k,v in hook_map.items()})
+        self.assertEqual(profile['frequency_khz'], 2000000)
+        self.assertEqual(MODULE.DEFAULT_CONFIG['frequency_khz'], 2000000)
+        self.assertEqual([sum(first//32 == node for first in hook_map.values()) for node in (0,1)], [6,6])
+
+    def test_moved_vm_preserves_old_released_policies(self):
+        c = self.controller([132,133,134], frequency=2000000)
+        self.assertEqual(c.targets, {39,40,41,42,43,44,103,104,105,106,107,108})
+        before = c.snapshot()
+        c.apply(2000000)
+        after = c.snapshot()
+        for number in {7,8,12,13,17,18,71,72,76,77,81,82}:
+            self.assertEqual(after['policies'][f'policy{number}'], before['policies'][f'policy{number}'])
+
     def test_reapply_performs_no_sysfs_writes_when_already_fixed(self):
         c = self.controller([116])
         c.apply(2000000)

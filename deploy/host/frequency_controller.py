@@ -20,9 +20,9 @@ import time
 
 
 FIRST_CORES = {111: 5, 112: 10, 113: 15, 114: 25, 115: 30, 116: 35,
-               132: 7, 133: 12, 134: 17, 135: 27, 136: 32, 137: 37}
+               132: 39, 133: 41, 134: 43, 135: 27, 136: 32, 137: 37}
 DEFAULT_CONFIG = {"hostname": "pve01", "cpu_model_contains": "AMD EPYC 7452",
-                  "online_cpus": "0-127", "frequency_khz": 2350000,
+                  "online_cpus": "0-127", "frequency_khz": 2000000,
                   "vm_first_cores": {str(k): v for k, v in FIRST_CORES.items()}}
 MUTABLE = ("scaling_min_freq", "scaling_max_freq", "scaling_governor", "boost")
 FIELDS = MUTABLE + ("scaling_driver", "related_cpus", "freqdomain_cpus",

@@ -113,8 +113,10 @@ def _artifact_allowed(plan, relative):
         return relative.suffix == '.class'
     if plan.artifact == 'javascript':
         return relative.suffix == '.js'
-    if plan.artifact == 'source':
-        return relative.suffix == '.pyc' or relative.parts[0] == '__pycache__' and relative.suffix == '.pyc'
+    if plan.artifact == 'script':
+        return (len(relative.parts) == 2 and relative.parts[0] == '__pycache__'
+                and relative.suffix == '.pyc'
+                and relative.name.startswith(plan.source.stem + '.'))
     if plan.artifact == 'directory':
         return relative.parts[0] == 'published'
     return False
