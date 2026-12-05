@@ -9,6 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from app.settings import settings
+from app.judge_catalog import CATALOG_ID, CATALOG_DIGEST, CATALOG_CAPABILITY, PROFILES
 
 
 class BackendError(RuntimeError):
@@ -94,7 +95,7 @@ class BackendClient:
         except (URLError, TimeoutError, socket.timeout) as error:
             raise _unavailable() from None
 
-    def register_node(self, execution_capabilities=None, execution_revision=None) -> str:
+    def register_node(self, execution_capabilities=None, execution_revision=None, runtime_profile_ids=None) -> str:
         response = self._request(
             "POST",
             "/internal/judge/nodes/register",
@@ -103,7 +104,9 @@ class BackendClient:
                 "node_secret": settings.node_secret,
                 "total_slots": settings.total_slots,
                 "agent_version": settings.agent_version,
-                "execution_capabilities": execution_capabilities or [],
+                "execution_capabilities": sorted(set([*(execution_capabilities or []), CATALOG_CAPABILITY])),
+                "catalog_id": CATALOG_ID, "catalog_digest": CATALOG_DIGEST,
+                "runtime_profile_ids": runtime_profile_ids if runtime_profile_ids is not None else [p["profile_id"] for p in PROFILES.values()],
                 "execution_revision": execution_revision,
             },
         )

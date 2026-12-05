@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+from app.judge_catalog import CATALOG_DIGEST
 
 
 DEFAULT_OUTPUT_LIMIT_BYTES = 128 * 1024**2
@@ -15,9 +16,11 @@ class Settings:
     cpu_pinning: bool = os.getenv("JUDGE_CPU_PINNING", "true").lower() == "true"
     testcase_parallelism: int = int(os.getenv("JUDGE_TESTCASE_PARALLELISM", "4"))
     work_root: Path = Path(os.getenv("JUDGE_WORK_ROOT", "/tmp/zerone-judge"))
-    agent_version: str = "0.3.5"
-    editor_runtime_image: str = os.getenv("JUDGE_EDITOR_RUNTIME_IMAGE", "zoj-editor-runtime:agent-v1")
-    editor_renderer_image: str = os.getenv("JUDGE_EDITOR_RENDERER_IMAGE", "zoj-editor-renderer:agent-v1")
+    agent_version: str = "0.4.0"
+    taskfs_bytes: int = 4 * 1024**3
+    taskfs_inodes: int = 65536
+    editor_runtime_image: str = os.getenv("JUDGE_EDITOR_RUNTIME_IMAGE", "zoj-editor-runtime:catalog-" + CATALOG_DIGEST[:24])
+    editor_renderer_image: str = os.getenv("JUDGE_EDITOR_RENDERER_IMAGE", "zoj-editor-renderer:catalog-" + CATALOG_DIGEST[:24])
     poll_interval_seconds: float = float(os.getenv("JUDGE_POLL_INTERVAL_SECONDS", "1"))
     long_poll_seconds: float = float(os.getenv("JUDGE_LONG_POLL_SECONDS", "20"))
     heartbeat_interval_seconds: float = float(os.getenv("JUDGE_HEARTBEAT_INTERVAL_SECONDS", "2"))
@@ -30,6 +33,10 @@ class Settings:
     isolate_box_id_base: int = int(os.getenv("JUDGE_ISOLATE_BOX_ID_BASE", "100"))
     isolate_box_id_count: int = int(os.getenv("JUDGE_ISOLATE_BOX_ID_COUNT", "1000"))
     output_limit_bytes: int = int(os.getenv("JUDGE_OUTPUT_LIMIT_BYTES", str(DEFAULT_OUTPUT_LIMIT_BYTES)))
+    checker_cache_max_bytes: int = int(os.getenv("JUDGE_CHECKER_CACHE_MAX_BYTES", str(2 * 1024**3)))
+    checker_cache_max_entries: int = int(os.getenv("JUDGE_CHECKER_CACHE_MAX_ENTRIES", "256"))
+    checker_cache_idle_seconds: int = int(os.getenv("JUDGE_CHECKER_CACHE_IDLE_SECONDS", str(7 * 86400)))
+    memory_budget_mb: int | None = int(os.environ["JUDGE_MEMORY_BUDGET_MB"]) if os.getenv("JUDGE_MEMORY_BUDGET_MB") else None
     run_once: bool = os.getenv("JUDGE_RUN_ONCE", "false").lower() == "true"
 
 

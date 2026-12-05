@@ -7,11 +7,14 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from threading import Event, Thread
 
 from app.backend_client import BackendClient, BackendError
-from app.executor import FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, JudgeExecutor
+from app.executor import FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, JudgeExecutor, cleanup_isolate_box
 from app.editor_executor import EditorExecutor, cleanup_editor_containers
 from app.editor_protocol import PROTOCOL
 from app.log_forwarder import LogForwarder
 from app.settings import settings
+from app.workspace_registry import WorkspaceRegistry
+from app.taskfs import recover as recover_taskfs, TaskFSCapacityError
+from app.memory_pool import ResourceCapacityError, WorkerUnhealthyError, check_healthy
 
 import subprocess
 
@@ -22,21 +25,8 @@ def cleanup_isolate_boxes() -> None:
     print(f"[judge-agent] cleaning isolate boxes {start}~{end - 1}")
 
     for box_id in range(start, end):
-        try:
-            subprocess.run(
-                [
-                    "isolate",
-                    "--cg",
-                    f"--box-id={box_id}",
-                    "--cleanup",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-                check=False,
-            )
-        except Exception:
-            pass
+        cleanup_isolate_box(box_id, timeout_seconds=2)
+
 
 def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_executor=None) -> None:
     stop_keepalive = Event()
@@ -120,7 +110,8 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
             except RuntimeError as error:
                 print(f"[judge-agent] testcase progress report failed: {error}")
                 handle_backend_error(error)
-        result = executor.judge(job, progress=report_progress, case_progress=report_case)
+        result = executor.judge(job, progress=report_progress, case_progress=report_case,
+                                cancelled=lease_lost.is_set)
         report = dict(
             job_id=job["judge_job_id"],
             lease_token=job["lease_token"],
@@ -144,6 +135,16 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
                     raise
                 time.sleep(1)
         print(f"[judge-agent] reported {job['judge_job_id']} status={result.status}")
+    except (TaskFSCapacityError, ResourceCapacityError):
+        # No participant verdict: stop renewal and let Core lease expiry
+        # perform its existing immutable-assignment retry.
+        print(f"[judge-agent] admission deferred job={job['judge_job_id']}: host capacity unavailable", flush=True)
+        return
+    except WorkerUnhealthyError as error:
+        # No participant verdict is inferred from uncertain sandbox health.
+        # Stop lease renewal; Core retains ownership of expiry/retry policy.
+        print(f"[judge-agent] quarantined job={job['judge_job_id']}: {error}", flush=True)
+        raise
     except Exception as error:
         if lease_lost.is_set() or (isinstance(error, BackendError) and error.lease_lost):
             print(f"[judge-agent] stopped {job['judge_job_id']}: 채점 작업의 소유권을 잃어 결과 보고를 중단했습니다. {error}")
@@ -175,19 +176,38 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
 
 
 def main() -> None:
+    # Local mode exists for explicit developer tests, never online capability.
+    if settings.sandbox_mode != "isolate" or settings.checker_sandbox_mode != "isolate":
+        raise RuntimeError("online judge requires isolate for compilers and checkers")
+    with WorkspaceRegistry(settings.work_root).instance():
+        return _run_main()
+
+
+def _run_main() -> None:
     import hashlib
     from app.runtime_policy import runtime_fingerprint
+    from app.judge_catalog import PROFILES, INTERNAL_PROFILE_IDS
     faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
     cleanup_isolate_boxes()
     cleanup_editor_containers(settings.node_name)
+    filesystems = recover_taskfs(settings.work_root / ".taskfs")
+    if filesystems["failed"] or filesystems["invalid"]:
+        from app.memory_pool import quarantine
+        quarantine("taskfs_startup_cleanup_unconfirmed")
+        raise WorkerUnhealthyError("TaskFS startup cleanup is unconfirmed")
+    recovered = WorkspaceRegistry(settings.work_root).sweep()
+    print(f"[judge-agent] recovered workspaces {recovered}", flush=True)
     client = BackendClient()
     executor = JudgeExecutor()
     editor_executor = EditorExecutor()
     execution_revision = hashlib.sha256(((editor_executor.revision or "") + runtime_fingerprint()).encode()).hexdigest()
     while True:
+        check_healthy()
         try:
             node_id = client.register_node([*editor_executor.capabilities, FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, "judge-icpc-languages-v1", "judge-zoj-runtime-v1"],
-                                           execution_revision)
+                                           execution_revision,
+                                           [*(p["profile_id"] for p in PROFILES.values()),
+                                            *(INTERNAL_PROFILE_IDS if editor_executor.capabilities else [])])
             break
         except RuntimeError as error:
             print(f"[judge-agent] register failed: {error}")
@@ -202,6 +222,7 @@ def main() -> None:
             running = set()
             last_heartbeat = 0.0
             while True:
+                check_healthy()
                 now = time.monotonic()
                 if now - last_heartbeat >= max(settings.heartbeat_interval_seconds, 0.5):
                     try:
@@ -216,17 +237,25 @@ def main() -> None:
                 for future in done:
                     try:
                         future.result()
+                    except WorkerUnhealthyError:
+                        # Restart must confirm owned sandbox cleanup before
+                        # it can register again; never claim after a leak.
+                        raise
                     except Exception as error:
                         print(f"[judge-agent] job worker failed: {error}")
 
                 free_slots = settings.total_slots - len(running)
                 if free_slots > 0:
+                    check_healthy()
                     try:
                         claimed = client.claim(node_id, free_slots)
                     except RuntimeError as error:
                         print(f"[judge-agent] claim failed: {error}")
                         time.sleep(settings.poll_interval_seconds)
                         continue
+                    # A claim already in flight may return after another job
+                    # quarantines the node. Do not execute its returned leases.
+                    check_healthy()
                     for job in claimed:
                         print(f"[judge-agent] claimed {job['judge_job_id']} submission={job['submission']['submission_id']}")
                         running.add(pool.submit(judge_one, client, executor, job, editor_executor))

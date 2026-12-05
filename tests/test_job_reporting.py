@@ -13,7 +13,7 @@ CASES = [{'index': 1, 'final_status': 'accepted', 'output_base64': 'NQo='}]
 
 def test_reconfirmation_phase_does_not_create_an_extra_case_result():
     client, executor = Mock(), Mock()
-    def run(job, progress, case_progress):
+    def run(job, progress, case_progress, cancelled=None):
         progress('judging', 0, 1, progress_phase='tle_confirmation')
         progress('judging', 0, 1)
         case_progress(CASES[0], 1, 1)
@@ -36,7 +36,7 @@ def failure(status=422, code='testcase_results_invalid'):
 def test_ownership_loss_never_retries_or_reports_a_fallback_result(status, code, stage):
     client, executor = Mock(), Mock()
     error = failure(status, code)
-    def run(job, progress, case_progress):
+    def run(job, progress, case_progress, cancelled=None):
         if stage == 'progress':
             progress('judging', 0, 1)
         elif stage == 'case':
@@ -56,7 +56,7 @@ def test_ownership_loss_never_retries_or_reports_a_fallback_result(status, code,
 def test_invalid_evidence_is_not_retried_and_becomes_one_safe_system_error(stage):
     client, executor = Mock(), Mock()
     error = failure()
-    def run(job, progress, case_progress):
+    def run(job, progress, case_progress, cancelled=None):
         if stage == 'case': case_progress(CASES[0], 1, 1)
         return ExecutionResult('accepted', testcase_results=CASES)
     executor.judge.side_effect = run

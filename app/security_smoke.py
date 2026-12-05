@@ -5,6 +5,7 @@ import base64
 import tempfile
 
 from app.executor import JudgeExecutor
+from app.judge_catalog import assignment_profile, runtime_profile_id
 
 
 def run_checker_checks(executor: JudgeExecutor) -> None:
@@ -22,12 +23,12 @@ int main(int argc, char **argv) {
     for suffix in ("c", "cpp"):
         def job(index, answer=42):
             return {
-                "judge_job_id": f"checker-{suffix}-{index}",
+                **assignment_profile("python313"), "judge_job_id": f"checker-{suffix}-{index}",
                 "submission": {"language": "python313", "source_code": f"print({answer})"},
                 "problem": {"time_limit_ms": 3000, "memory_limit_mb": 512},
                 "testcases": [{"display_order": 1, "input_text": "", "output_text": "42\n"}],
                 "package_files": [
-                    {"role": "checker", "original_filename": f"fixture.{suffix}", "storage_key": f"fixture.{suffix}", "inline_bytes_b64": base64.b64encode(code).decode()},
+                    {"role": "checker", "source_language": "c11" if suffix == "c" else "cpp17", "runtime_profile_id": runtime_profile_id("c11" if suffix == "c" else "cpp17"), "original_filename": f"fixture.{suffix}", "storage_key": f"fixture.{suffix}", "inline_bytes_b64": base64.b64encode(code).decode()},
                     {"role": "package-resource", "original_filename": "fixture.h", "storage_key": "fixture.h", "inline_bytes_b64": base64.b64encode(b"#define FIXTURE_CHECKER 1\n").decode()},
                 ],
             }
@@ -49,7 +50,7 @@ def run() -> None:
         cases = {
             "python313": "print(42)",
             "python311": "import sys; assert sys.version_info[:3] == (3,11,17); print(42)",
-            "pypy3": "import sys; assert sys.version_info[:3] == (3,11,17); assert 'utf' in sys.stdin.encoding.lower(); print(42)",
+            "pypy3": "import sys; assert sys.version_info[:3] == (3,10,14); assert 'utf' in sys.stdin.encoding.lower(); print(42)",
             "kotlin": "fun main(){println(42)}",
             "c99": '#include <stdio.h>\nint main(void) { puts("42"); return 0; }',
             "cpp17": '#include <iostream>\nint main() { std::cout << 42 << "\\n"; }',
@@ -57,7 +58,7 @@ def run() -> None:
         }
         for language, code in cases.items():
             result = executor.judge({
-                "judge_job_id": "smoke-" + language,
+                **assignment_profile(language), "judge_job_id": "smoke-" + language,
                 "submission": {"language": language, "source_code": code},
                 "problem": {"time_limit_ms": 3000, "memory_limit_mb": 512},
                 "testcases": [{"display_order": 1, "input_text": "", "output_text": "42\n"}],
@@ -83,7 +84,7 @@ def run() -> None:
         source = ('from pathlib import Path\n'
                   f'print("LEAK" if Path({str(answer)!r}).exists() else "SAFE")\n')
         command = executor._prepare_command(job_dir, "python313", source)
-        result = executor._run_single_testcase(command, job_dir, {},
+        result = executor._run_single_testcase(command, job_dir, {"submission": {"language": "python313"}},
             {"display_order": 1, "input_text": "", "output_text": "SAFE\n"}, None, "fixture", None)
         assert result.result.status == "accepted", "Submission can see checker answer files"
         print("Checker answer isolation check: PASS", flush=True)

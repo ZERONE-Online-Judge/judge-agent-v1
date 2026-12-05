@@ -4,15 +4,18 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import base64
 import copy
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import codecs
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 import gzip
 import fcntl
 import itertools
+import io
 import json
 import math
 import os
 import re
 import signal
+import sys
 import stat
 import shutil
 import subprocess
@@ -24,8 +27,42 @@ from collections.abc import Callable
 
 from app.settings import DEFAULT_OUTPUT_LIMIT_BYTES, settings
 from app.cpu_pool import production_pool
-from app.runtime_policy import JAVA, JAVAC, PYTHON, jvm_heap_mb, with_runtime_limits
+from app.checker_cache import CheckerCache
+from app.memory_pool import MemoryPool, physical_budget_mib, check_healthy, quarantine, WorkerUnhealthyError
+from app.workspace_registry import WorkspaceRegistry
+from app.taskfs import TaskFilesystem, TaskFSError, TaskFSCapacityError, TaskFSCleanupError
+from app.taskfs_native import stage_tree, export_compiler_artifacts, CompilerArtifactLimit, native_shm_bytes
+from contextlib import nullcontext
+from app.runtime_policy import (JAVA, JAVAC, PYTHON, jvm_heap_mb, with_runtime_limits,
+    compilation_plan, prepare_compiler_files, execution_environment, compiler_artifact_allowed, python_bytecode_ready, compiler_workspace)
+from app.judge_catalog import CATALOG_ID, CATALOG_DIGEST, TIME, MEMORY, assert_assignment_profile, profile_for_language, runtime_profile_id
 from app.object_urls import resolve_object_url
+
+
+class UnreapedNativeSandbox(WorkerUnhealthyError):
+    pass
+
+
+def cleanup_isolate_box(box_id: int, *, timeout_seconds: float = 5) -> None:
+    """Confirm cleanup of the exact box used by this trusted invocation.
+
+    Startup callers enumerate only the configured owned range. There is no
+    guessed-path absence fallback: an unknown Isolate state stops admission.
+    """
+    reason = None
+    try:
+        result = subprocess.run(
+            ["/usr/bin/isolate", "--cg", f"--box-id={box_id}", "--cleanup"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=timeout_seconds, check=False,
+        )
+        if result.returncode == 0:
+            return
+        reason = f"isolate_cleanup_unconfirmed: box={box_id} exit={result.returncode}"
+    except Exception as error:
+        reason = f"isolate_cleanup_unconfirmed: box={box_id} {type(error).__name__}"
+    quarantine(reason)  # Must happen before CPU/memory context managers exit.
+    raise UnreapedNativeSandbox(reason)
 
 
 _isolate_box_counter = itertools.count()
@@ -37,6 +74,9 @@ REFERENCE_OUTPUT = "editor-reference-output-v1"
 MAX_REFERENCE_OUTPUT_BYTES = DEFAULT_OUTPUT_LIMIT_BYTES
 MAX_CASE_OUTPUT_BYTES = 256 * 1024
 MAX_RUN_OUTPUT_BYTES = 16 * 1024 * 1024
+# Whole-suite JSON is only a small-input optimization. Larger valid testcase
+# files stay in object storage and are fetched separately for each live case.
+MAX_INLINE_BUNDLE_BYTES = 8 * 1024 * 1024
 
 
 def reference_output(job):
@@ -46,20 +86,8 @@ def reference_output(job):
             and len(job.get("testcases", [])) == 1)
 
 
-_LANGUAGE_TIME_LIMIT_ADJUSTMENTS: dict[str, tuple[float, int]] = {
-    "java8": (2.0, 1000),
-    "python313": (3.0, 2000),
-    "python311": (3.0, 2000),
-    "pypy3": (3.0, 2000),
-    "kotlin": (2.0, 1000),
-}
-_LANGUAGE_MEMORY_LIMIT_ADJUSTMENTS: dict[str, tuple[float, int]] = {
-    "java8": (2.0, 16),
-    "python313": (2.0, 32),
-    "python311": (2.0, 32),
-    "pypy3": (2.0, 128),
-    "kotlin": (2.0, 16),
-}
+_LANGUAGE_TIME_LIMIT_ADJUSTMENTS = TIME
+_LANGUAGE_MEMORY_LIMIT_ADJUSTMENTS = MEMORY
 
 
 @dataclass(frozen=True)
@@ -77,6 +105,7 @@ class PreparedChecker:
     command: list[str]
     cwd: Path
     cached_binary: Path | None = None
+    language: str = "cpp17"
 
 
 @dataclass(frozen=True)
@@ -122,8 +151,22 @@ class JudgeExecutor:
         self.checker_cache_root = self.work_root / "checker-cache" / "v2"
         self.work_root.mkdir(parents=True, exist_ok=True)
         self.checker_cache_root.mkdir(parents=True, exist_ok=True)
+        self.checker_cache = CheckerCache(self.checker_cache_root,
+            max_bytes=settings.checker_cache_max_bytes,
+            max_entries=settings.checker_cache_max_entries,
+            idle_seconds=settings.checker_cache_idle_seconds)
 
-    def judge(self, job: dict, progress: ProgressCallback | None = None, case_progress=None) -> ExecutionResult:
+    def judge(self, job: dict, progress: ProgressCallback | None = None, case_progress=None, cancelled=None) -> ExecutionResult:
+        # One executor serves multiple jobs. Cancellation belongs to this job,
+        # including its compiler/checker and parallel testcase worker threads.
+        if cancelled is not None:
+            self = copy.copy(self)
+            self._cancelled = cancelled
+        self._check_cancelled()
+        try:
+            assert_assignment_profile(job)
+        except (ValueError, KeyError, TypeError):
+            return ExecutionResult("system_error", "runtime_profile_mismatch")
         submission = job["submission"]
         language = submission["language"]
         source_code = submission["source_code"]
@@ -147,40 +190,49 @@ class JudgeExecutor:
         ):
             return ExecutionResult("system_error", "채점할 활성 테스트가 없습니다. 테스트 케이스를 등록하고 활성화한 뒤 다시 요청해 주세요.")
         job_dir = self.work_root / job["judge_job_id"]
-        if job_dir.exists():
-            shutil.rmtree(job_dir)
-        job_dir.mkdir(parents=True)
+        with WorkspaceRegistry(self.work_root).lease(job_dir, "native"):
+            if job_dir.exists():
+                shutil.rmtree(job_dir)
+            job_dir.mkdir(parents=True)
+            cleanup_workspace = True
 
-        try:
-            testcase_total = len(job.get("testcases") or []) or None
-            if progress:
-                progress("preparing", 0 if testcase_total is not None else None, testcase_total)
-            prepare_started_at = time.monotonic()
-            prepared = self._prepare_command(job_dir, language, source_code)
-            print(
-                f"[judge-agent] job={job_id} stage=prepare:done elapsed={time.monotonic() - prepare_started_at:.3f}s",
-                flush=True,
-            )
-            if isinstance(prepared, ExecutionResult):
-                return prepared
-            testcases = job.get("testcases") or []
-            if testcases:
-                source_hash = hashlib.sha256(source_code.encode("utf-8")).hexdigest()
-                result = self._run_testcases(prepared, job_dir, job, testcases, source_hash, progress, case_progress)
-            else:
-                result = self._run_final(prepared, job_dir, job)
-            print(
-                f"[judge-agent] job={job_id} stage=judge:done status={result.status} elapsed={time.monotonic() - started_at:.3f}s",
-                flush=True,
-            )
-            return result
-        finally:
-            cleanup_started_at = time.monotonic()
-            self._remove_tree(job_dir)
-            print(
-                f"[judge-agent] job={job_id} stage=cleanup:done elapsed={time.monotonic() - cleanup_started_at:.3f}s",
-                flush=True,
-            )
+            try:
+                testcase_total = len(job.get("testcases") or []) or None
+                if progress:
+                    progress("preparing", 0 if testcase_total is not None else None, testcase_total)
+                prepare_started_at = time.monotonic()
+                prepared = self._prepare_command(job_dir, language, source_code)
+                print(
+                    f"[judge-agent] job={job_id} stage=prepare:done elapsed={time.monotonic() - prepare_started_at:.3f}s",
+                    flush=True,
+                )
+                if isinstance(prepared, ExecutionResult):
+                    return prepared
+                testcases = job.get("testcases") or []
+                if testcases:
+                    source_hash = hashlib.sha256(source_code.encode("utf-8")).hexdigest()
+                    result = self._run_testcases(prepared, job_dir, job, testcases, source_hash, progress, case_progress)
+                else:
+                    result = self._run_final(prepared, job_dir, job)
+                print(
+                    f"[judge-agent] job={job_id} stage=judge:done status={result.status} elapsed={time.monotonic() - started_at:.3f}s",
+                    flush=True,
+                )
+                return result
+            except WorkerUnhealthyError:
+                # An unknown sandbox may still reference this directory. Keep
+                # its registry marker for confirmed cleanup on restart.
+                cleanup_workspace = False
+                raise
+            finally:
+                cleanup_started_at = time.monotonic()
+                if cleanup_workspace:
+                    self._remove_tree(job_dir)
+                print(
+                    f"[judge-agent] job={job_id} stage=cleanup:{'done' if cleanup_workspace else 'deferred'} "
+                    f"elapsed={time.monotonic() - cleanup_started_at:.3f}s",
+                    flush=True,
+                )
 
     def _hydrate_job_bundle(self, job: dict) -> None:
         testcases = job.get("testcases") or []
@@ -193,101 +245,143 @@ class JudgeExecutor:
         if not isinstance(bundle_url, str) or not bundle_url:
             return
         try:
-            raw = self._read_object_bytes(bundle_url, "", timeout=settings.object_read_timeout_seconds)
+            raw = self._read_object_bytes(bundle_url, "", timeout=settings.object_read_timeout_seconds,
+                                          max_bytes=MAX_INLINE_BUNDLE_BYTES)
             if raw[:2] == b"\x1f\x8b":
-                raw = gzip.decompress(raw)
-            payload = json.loads(raw.decode("utf-8"))
-            if isinstance(payload.get("testcases"), list):
-                job["testcases"] = payload["testcases"]
-            if isinstance(payload.get("package_files"), list):
-                job["package_files"] = payload["package_files"]
+                with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                    raw = stream.read(MAX_INLINE_BUNDLE_BYTES + 1)
+            if len(raw) > MAX_INLINE_BUNDLE_BYTES:
+                raise ValueError("inline bundle exceeds memory budget")
+            self._check_cancelled()
+            payload = json.loads(raw)
+            assert_assignment_profile(job)
+            if (payload.get("catalog_id") != CATALOG_ID
+                    or payload.get("catalog_digest") != CATALOG_DIGEST
+                    or ("runtime_profile_id" in payload
+                        and payload["runtime_profile_id"] != job["runtime_profile_id"])):
+                raise ValueError("optional bundle runtime profile is stale")
+            for field, keys in (("problem", ("problem_id",)), ("testcase_set", ("testcase_set_id", "version"))):
+                if isinstance(job.get(field), dict) and isinstance(payload.get(field), dict):
+                    if any(job[field].get(key) != payload[field].get(key) for key in keys if job[field].get(key) is not None):
+                        raise ValueError("optional bundle problem version differs")
+            # Validate the whole optimization before publishing any replacement.
+            # Original signed URLs/storage keys remain authoritative and intact.
+            cases = self._bundle_testcases(testcases, payload.get("testcases"))
+            assets = (self._bundle_package_files(job.get("package_files") or [], payload["package_files"])
+                      if "package_files" in payload else job.get("package_files") or [])
+            job["testcases"] = cases
+            if "package_files" in payload:
+                job["package_files"] = assets
+        except CancelledError:
+            raise
         except Exception as error:
             # fall back to per-object flow
             print(f"[judge-agent] bundle hydrate skipped: {type(error).__name__}", flush=True)
             return
 
+    @staticmethod
+    def _bundle_testcases(original, bundled):
+        if not isinstance(bundled, list) or len(original) != len(bundled):
+            raise ValueError("optional bundle testcase set differs")
+        if len({case.get("display_order") for case in original}) != len(original):
+            raise ValueError("original testcase identity is duplicated")
+        current = {}
+        for case in bundled:
+            order = case.get("display_order")
+            if type(order) is not int or order < 1 or order in current:
+                raise ValueError("optional bundle testcase identity is invalid")
+            current[order] = case
+        merged = []
+        for case in original:
+            item = current.get(case.get("display_order"))
+            if item is None:
+                raise ValueError("optional bundle testcase is missing")
+            for key in ("testcase_id", "testcase_set_id", "input_storage_key", "output_storage_key"):
+                if case.get(key) is not None and item.get(key) != case[key]:
+                    raise ValueError("optional bundle testcase reference differs")
+            for key in ("time_limit_ms_override", "memory_limit_mb_override"):
+                if case.get(key) != item.get(key):
+                    raise ValueError("optional bundle testcase limits differ")
+            for field in ("input_text", "output_text"):
+                if not isinstance(item.get(field), str) or (isinstance(case.get(field), str) and case[field] != item[field]):
+                    raise ValueError("optional bundle testcase bytes differ")
+            merged.append({**case, "input_text": item["input_text"], "output_text": item["output_text"]})
+        return merged
+
+    @staticmethod
+    def _bundle_package_files(original, bundled):
+        if not isinstance(bundled, list) or len(original) != len(bundled):
+            raise ValueError("optional bundle package file set differs")
+        def identity(item):
+            reference = item.get("storage_key") or item.get("asset_id") or item.get("sha256")
+            if not isinstance(reference, str) or not reference or not isinstance(item.get("role"), str):
+                raise ValueError("optional bundle asset identity is invalid")
+            return item["role"], reference
+        current = {}
+        for item in bundled:
+            key = identity(item)
+            if key in current:
+                raise ValueError("optional bundle asset identity is duplicated")
+            current[key] = item
+        merged = []
+        for asset in original:
+            item = current.get(identity(asset))
+            if item is None:
+                raise ValueError("optional bundle asset is missing")
+            for key in ("asset_id", "original_filename", "sha256", "version", "version_hash"):
+                if asset.get(key) is not None and item.get(key) != asset[key]:
+                    raise ValueError("optional bundle asset reference differs")
+            if asset["role"] == "checker":
+                for value in (asset, item):
+                    language = value.get("source_language")
+                    if not language or value.get("runtime_profile_id") != runtime_profile_id(language):
+                        raise ValueError("optional bundle checker is not profile-pinned")
+                if (item["source_language"], item["runtime_profile_id"]) != (asset["source_language"], asset["runtime_profile_id"]):
+                    raise ValueError("optional bundle checker profile differs")
+            content = base64.b64decode(item["inline_bytes_b64"], validate=True)
+            if asset.get("sha256") and hashlib.sha256(content).hexdigest() != asset["sha256"]:
+                raise ValueError("optional bundle asset checksum differs")
+            merged.append({**asset, "inline_bytes_b64": item["inline_bytes_b64"]})
+        return merged
+
     def _prepare_command(self, job_dir: Path, language: str, source_code: str) -> list[str] | ExecutionResult:
-        if language in {"python311", "python313", "pypy3"}:
-            interpreter = ("/usr/local/bin/pypy3" if language == "pypy3" else
-                           PYTHON if language == "python311" else "/usr/local/bin/python3.13")
-            if self.sandbox_mode == "local" and not Path(interpreter).exists() and language == "python313":
-                interpreter = "/usr/bin/python3"
-            return self._compile(job_dir, "main.py", source_code,
-                [interpreter, "-m", "py_compile", "main.py"],
-                [interpreter, str(job_dir / "main.py")])
-        if language == "kotlin":
-            return self._compile(job_dir, "Main.kt", source_code,
-                ["/usr/local/bin/kotlinc", "-J-Xmx512m", "-J-XX:ActiveProcessorCount=1",
-                 "Main.kt", "-include-runtime", "-d", "program.jar"],
-                [JAVA, "-jar", str(job_dir / "program.jar")])
-        if language == "cpp17":
-            return self._compile(
-                job_dir,
-                "main.cpp",
-                source_code,
-                ["/usr/bin/g++", "-B/usr/bin", "-std=c++17", "-O2", "main.cpp", "-o", "main"],
-                [str(job_dir / "main")]
-            )
-        if language == "c99":
-            return self._compile(
-                job_dir,
-                "main.c",
-                source_code,
-                ["/usr/bin/gcc", "-B/usr/bin", "-std=c99", "-O2", "main.c", "-o", "main"],
-                [str(job_dir / "main")]
-            )
-        if language == "java8":
-            return self._prepare_java(job_dir, source_code)
-        return ExecutionResult(
-            status="system_error",
-            message=f"unsupported language: {language}",
-        )
+        self._check_cancelled()
+        try:
+            plan = compilation_plan(language, job_dir, output_name="main")
+        except ValueError:
+            return ExecutionResult("system_error", "unsupported_runtime_profile")
+        plan.source.write_text(source_code, encoding="utf-8")
+        prepare_compiler_files(plan)
+        if plan.compile:
+            with compiler_workspace(plan):
+                compiled = self._run_compiler(plan.compile, job_dir, environment=plan.environment,
+                                              timeout_seconds=plan.timeout_seconds, artifact_plan=plan)
+            if getattr(compiled, "execution_error", None):
+                return ExecutionResult("system_error", compiled.execution_error)
+            if compiled.returncode != 0 or not python_bytecode_ready(language, job_dir, plan.source.name):
+                return ExecutionResult("compile_error", self._compiler_message(compiled) or "Python bytecode was not produced")
+        return plan.run
 
-    def _compile(self, job_dir: Path, filename: str, source_code: str, compile_command: list[str], run_command: list[str]) -> list[str] | ExecutionResult:
-        (job_dir / filename).write_text(source_code, encoding="utf-8")
-        compiled = self._run_compiler(compile_command, job_dir)
+    @staticmethod
+    def _compiler_message(completed):
+        streams = [str(value).strip() for value in (completed.stderr, completed.stdout) if value and str(value).strip()]
+        limit = 4000 if len(streams) == 1 else 1999
+        message = "\n".join(value[-limit:] for value in streams)
+        return re.sub(r"[\ud800-\udfff]", "\ufffd", message)
 
-        if getattr(compiled, "execution_error", None):
-            return ExecutionResult("system_error", compiled.execution_error)
-        if compiled.returncode != 0:
-            return ExecutionResult(
-                status="compile_error",
-                message=compiled.stderr[-4000:] or compiled.stdout[-4000:],
-            )
-        return run_command
-
-    def _prepare_java(self, job_dir: Path, source_code: str) -> list[str] | ExecutionResult:
-        (job_dir / "Main.java").write_text(source_code, encoding="utf-8")
-        compiled = self._run_compiler(
-            [
-                JAVAC,
-                "-encoding", "UTF-8",
-                "-J-Xmx256m",
-                "-J-XX:ActiveProcessorCount=1",
-                "-J-XX:+UseSerialGC",
-                "--release",
-                "8",
-                "Main.java",
-            ],
-            job_dir,
-        )
-        if getattr(compiled, "execution_error", None):
-            return ExecutionResult("system_error", compiled.execution_error)
-        if compiled.returncode != 0:
-            return ExecutionResult(
-                status="compile_error",
-                message=compiled.stderr[-4000:] or compiled.stdout[-4000:],
-            )
-        return [JAVA, "-cp", str(job_dir), "Main"]
-
-    def _run_compiler(self, command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    def _run_compiler(self, command: list[str], cwd: Path, *, environment=None, timeout_seconds=120, artifact_plan=None) -> subprocess.CompletedProcess[str]:
         # Compiler input is untrusted too (e.g. absolute #include / .incbin).
         # Only this compilation directory is writable inside the sandbox.
         original_mode = stat.S_IMODE(cwd.stat().st_mode)
         if self.sandbox_mode == "isolate":
             cwd.chmod(original_mode | 0o777)
         try:
-            return self._run_command(command, cwd, timeout_seconds=60 if Path(command[0]).name == "kotlinc" else 20)
+            with self._memory_stage(2048 + 512):
+                diagnostic_runner = copy.copy(self)
+                diagnostic_runner.text_capture_limit_bytes = 16 * 1024
+                diagnostic_runner.text_capture_tail = True
+                diagnostic_runner._compiler_plan = artifact_plan
+                return diagnostic_runner._run_command(command, cwd, timeout_seconds=timeout_seconds, memory_limit_mb=2048, environment=environment)
         finally:
             cwd.chmod(original_mode)
 
@@ -298,6 +392,7 @@ class JudgeExecutor:
             timeout_seconds=self._problem_time_limit_seconds(job),
             stdin="",
             memory_limit_mb=self._problem_memory_limit_mb(job),
+            environment=execution_environment(job["submission"]["language"], job_dir),
         )
         if getattr(completed, "execution_error", None):
             return self._execution_result("system_error", completed.execution_error, completed=completed)
@@ -325,6 +420,11 @@ class JudgeExecutor:
         checker = None if reference else self._prepare_checker(job_dir, job.get("package_files") or [])
         if isinstance(checker, ExecutionResult):
             return checker
+        # Freeze the shared compiler outputs before any case directory exists.
+        # A local job copy keeps this thread-safe when one executor owns jobs.
+        job = {**job, "_native_artifacts": self._runtime_artifact_paths(
+            job_dir, job.get("submission", {}).get("language"),
+        )} if self.sandbox_mode == "isolate" else job
         total = len(testcases)
         # scoring_mode is supplied by the authenticated assignment endpoint,
         # never by a participant's source or its archive. Independent subtasks
@@ -523,7 +623,117 @@ class JudgeExecutor:
             return not self._has_timeout_evidence(result, "cpu")
         return (result.result.status == "system_error" and result.timing is not None
                 and result.timing.timeout_origin in {"unknown", "watchdog"})
+    def _runtime_artifact_paths(self, job_dir: Path, language: str | None) -> tuple[Path, ...]:
+        paths = []
+        excluded = {"cases", "checker"}
+        if language is not None and profile_for_language(language)["artifact"] == "directory":
+            # dotnet publish duplicates its runtime in bin/obj; only published
+            # outputs are used by the pinned execution command.
+            excluded.update({"bin", "obj"})
+        for directory, folders, files in os.walk(job_dir):
+            parent = Path(directory)
+            folders[:] = [name for name in folders
+                          if not name.startswith(".")
+                          and not (parent == job_dir and name in excluded)]
+            for name in folders + files:
+                path = parent / name
+                if name.startswith("."):
+                    continue
+                if path.is_symlink():
+                    raise ValueError("Compiler artifacts must not contain symbolic links")
+                if path.is_file():
+                    paths.append(path.relative_to(job_dir))
+        return tuple(sorted(paths))
+
     def _run_single_testcase(
+        self,
+        command: list[str],
+        job_dir: Path,
+        job: dict,
+        testcase: dict,
+        checker: PreparedChecker | None,
+        source_hash: str,
+        sandbox_container_id: str | None,
+    ) -> TestcaseRunResult:
+        order = int(testcase["display_order"])
+        cleanup_workspace = True
+        try:
+            participant_mb = self._testcase_memory_limit_mb(job, testcase)
+            # The checker executes after the submission, never concurrently.
+            process_mb = max(participant_mb, settings.sandbox_memory_mb if checker else 0)
+            # Inspect URL-backed data through bounded disk spools before
+            # reserving decode/child memory. A four-byte testcase must not be
+            # charged as two unknown128MiB Unicode files.
+            input_cost = self._spool_case_text(job_dir, testcase, "input")
+            expected_cost = self._spool_case_text(job_dir, testcase, "output")
+            io_mb = 512 + math.ceil((20*self.output_limit_bytes + 3*input_cost + 3*expected_cost)/1024**2)
+            with self._memory_stage(process_mb + io_mb):
+                return self._run_single_testcase_impl(
+                    command, job_dir, job, testcase, checker, source_hash,
+                    sandbox_container_id,
+                )
+        except WorkerUnhealthyError:
+            cleanup_workspace = False
+            raise
+        finally:
+            # A confirmed sandbox has released its file references. Unknown
+            # native cleanup retains the workspace under its registry marker.
+            if cleanup_workspace:
+                self._remove_tree(job_dir / "cases" / f"{order:03d}")
+                if checker:
+                    self._remove_tree(checker.cwd / "checker-cases" / f"{order:03d}")
+                self._remove_tree(job_dir / ".case-inputs" / f"{order:03d}")
+            testcase.pop("_native_input_path", None)
+            testcase.pop("_native_output_path", None)
+
+    def _spool_case_text(self, job_dir, testcase, field):
+        inline = testcase.get(field + "_text")
+        if isinstance(inline, str):
+            return sys.getsizeof(inline)
+        folder = job_dir / ".case-inputs" / f"{int(testcase['display_order']):03d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        destination = folder / (field + ".raw")
+        url = testcase.get(field + "_url")
+        key = testcase[field + "_storage_key"]
+        if url:
+            source = urlopen(self._absolute_url(url), timeout=settings.object_read_timeout_seconds)
+        else:
+            path = Path(key)
+            if not path.is_absolute():
+                path = self.work_root / "objects" / key
+            source = path.open("rb")
+        decoder = codecs.getincrementaldecoder("utf-8-sig")("surrogateescape")
+        count = total = 0
+        width = 1
+        deadline = time.monotonic() + settings.object_read_timeout_seconds
+        with source, destination.open("wb") as target:
+            while True:
+                self._check_cancelled()
+                if time.monotonic() > deadline:
+                    raise TimeoutError("testcase object read exceeded its deadline")
+                chunk = source.read(1024**2)
+                total += len(chunk)
+                if total > DEFAULT_OUTPUT_LIMIT_BYTES:
+                    raise ValueError("testcase object exceeds 128MiB")
+                target.write(chunk)
+                text = decoder.decode(chunk, final=not chunk)
+                count += len(text)
+                if width < 4 and re.search(r"[\U00010000-\U0010ffff]", text):
+                    width = 4
+                elif width < 2 and re.search(r"[\u0100-\uffff]", text):
+                    width = 2
+                if not chunk:
+                    break
+        testcase["_native_" + field + "_path"] = destination
+        return count*width + 128
+
+    def _case_text(self, testcase, field):
+        inline = testcase.get(field + "_text")
+        if isinstance(inline, str):
+            return inline
+        return testcase["_native_" + field + "_path"].read_bytes().decode("utf-8-sig", errors="surrogateescape")
+
+    def _run_single_testcase_impl(
         self,
         command: list[str],
         job_dir: Path,
@@ -540,21 +750,26 @@ class JudgeExecutor:
         def outcome(result):
             return TestcaseRunResult(order, result, timing=timing)
         try:
+            self._check_cancelled()
             case_dir = job_dir / "cases" / f"{order:03d}"
             case_dir.mkdir(parents=True, exist_ok=True)
             print(f"[judge-agent] job={job_id} testcase={order} stage=read-input:start", flush=True)
-            input_text = testcase.get("input_text") if isinstance(testcase.get("input_text"), str) else self._read_object(testcase.get("input_url"), testcase["input_storage_key"])
+            input_text = self._case_text(testcase, "input")
             print(f"[judge-agent] job={job_id} testcase={order} stage=read-input:done elapsed={time.monotonic() - started_at:.3f}s", flush=True)
             print(f"[judge-agent] job={job_id} testcase={order} stage=read-output:start", flush=True)
-            expected_text = testcase.get("output_text") if isinstance(testcase.get("output_text"), str) else self._read_object(testcase.get("output_url"), testcase["output_storage_key"])
+            expected_text = self._case_text(testcase, "output")
             print(f"[judge-agent] job={job_id} testcase={order} stage=read-output:done elapsed={time.monotonic() - started_at:.3f}s", flush=True)
             normalized_input = self._normalize_input_text(input_text)
             case_command = command
             if self.sandbox_mode == "isolate":
                 # Do not expose sibling cases or checker answer files to submissions.
-                for artifact in job_dir.iterdir():
-                    if artifact.is_file() and not artifact.is_symlink():
-                        shutil.copy2(artifact, case_dir / artifact.name)
+                artifacts = job.get("_native_artifacts")
+                if artifacts is None:
+                    artifacts = self._runtime_artifact_paths(job_dir, job["submission"]["language"])
+                for relative in artifacts:
+                    target = case_dir / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(job_dir / relative, target)
                 prefix = str(job_dir) + "/"
                 case_command = [str(case_dir) if part == str(job_dir)
                                 else str(case_dir / part[len(prefix):]) if part.startswith(prefix)
@@ -574,12 +789,15 @@ class JudgeExecutor:
                 sandbox_container_id=sandbox_container_id,
                 sandbox_mount_root=case_dir if self.sandbox_mode == "isolate" else None,
                 memory_limit_mb=self._testcase_memory_limit_mb(job, testcase),
+                environment=execution_environment(job["submission"]["language"], case_dir),
             )
             print(
                 f"[judge-agent] job={job_id} testcase={order} stage=run:done "
                 f"returncode={completed.returncode} elapsed={time.monotonic() - started_at:.3f}s",
                 flush=True,
             )
+        except (CancelledError, WorkerUnhealthyError, TaskFSCapacityError):
+            raise
         except Exception as error:
             message = f"testcase {order} system error: {type(error).__name__}: {error}"
             print(f"[judge-agent] job={job_id} testcase={order} status=system_error error={message}", flush=True)
@@ -598,10 +816,10 @@ class JudgeExecutor:
         if job.get("collect_all_results") is True and job.get("submission", {}).get("submission_kind") in {"editor_verification", "operator_test"}:
             output = getattr(completed, "stdout_prefix", None)
             if output is None:
-                output = (completed.stdout or "").encode("utf-8")[:MAX_REFERENCE_OUTPUT_BYTES if reference_output(job) else MAX_CASE_OUTPUT_BYTES]
+                output = (completed.stdout or "").encode("utf-8", errors="surrogateescape")[:MAX_REFERENCE_OUTPUT_BYTES if reference_output(job) else MAX_CASE_OUTPUT_BYTES]
             testcase["_editor_output"] = output
             size = getattr(completed, "stdout_size", None)
-            testcase["_editor_output_total_bytes"] = size if size is not None else len((completed.stdout or "").encode("utf-8"))
+            testcase["_editor_output_total_bytes"] = size if size is not None else len((completed.stdout or "").encode("utf-8", errors="surrogateescape"))
 
         if getattr(completed, "execution_error", None):
             return outcome(self._execution_result("system_error", completed.execution_error, order, runtime_ms=runtime_ms, memory_kb=memory_kb))
@@ -660,65 +878,57 @@ class JudgeExecutor:
         checker_files = [item for item in package_files if item.get("role") == "checker"]
         if not checker_files:
             return None
-        checker_file = checker_files[-1]
+        item = checker_files[-1]
+        language = item.get("source_language")
+        try:
+            profile = profile_for_language(language)
+            if item.get("runtime_profile_id") != runtime_profile_id(language):
+                raise ValueError("checker_runtime_profile_mismatch")
+        except (ValueError, TypeError):
+            return ExecutionResult("system_error", "checker_runtime_profile_mismatch")
         checker_dir = job_dir / "checker"
         checker_dir.mkdir(parents=True, exist_ok=True)
-
-        # validator is only used in testcase/package verification stage.
-        # judge runtime uses checker only (no validator re-run here).
-        checker_storage_key = str(checker_file.get("storage_key") or "")
-        resource_storage_keys = sorted(
-            str(item.get("storage_key") or "")
-            for item in package_files
-            if item.get("role") == "package-resource"
-        )
-        if checker_storage_key:
-            fast_cache_key = self._checker_cache_key_from_storage(checker_storage_key, resource_storage_keys)
-            fast_binary = self.checker_cache_root / fast_cache_key / "checker"
-            if fast_binary.exists():
-                shutil.copy2(fast_binary, checker_dir / "checker")
-                return PreparedChecker([str(checker_dir / "checker")], checker_dir, cached_binary=fast_binary)
-
-        resources = [item for item in package_files if item.get("role") == "package-resource"]
-        resource_blobs: list[tuple[str, bytes]] = []
-        for resource in resources:
-            resource_name = Path(resource.get("original_filename") or resource["storage_key"]).name
-            resource_bytes = self._package_file_bytes(resource)
-            resource_blobs.append((resource_name, resource_bytes))
-            (checker_dir / resource_name).write_bytes(resource_bytes)
-
-        filename = Path(checker_file.get("original_filename") or checker_file["storage_key"]).name
-        checker_bytes = self._package_file_bytes(checker_file)
-        source_path = checker_dir / filename
-        source_path.write_bytes(checker_bytes)
-        suffix = source_path.suffix.lower()
-        if suffix == ".py":
-            return PreparedChecker(
-                [
-                    PYTHON if self.checker_sandbox_mode != "local" or Path(PYTHON).exists() else "/usr/bin/python3",
-                    str(source_path),
-                ],
-                checker_dir,
-            )
-        if suffix in {".cpp", ".cc", ".cxx"}:
-            cached = self._ensure_cached_checker_binary(filename, suffix, checker_bytes, resource_blobs)
-            if isinstance(cached, ExecutionResult):
-                return cached
-            shutil.copy2(cached, checker_dir / "checker")
-            return PreparedChecker([str(checker_dir / "checker")], checker_dir, cached_binary=cached)
-        if suffix == ".c":
-            cached = self._ensure_cached_checker_binary(filename, suffix, checker_bytes, resource_blobs)
-            if isinstance(cached, ExecutionResult):
-                return cached
-            shutil.copy2(cached, checker_dir / "checker")
-            return PreparedChecker([str(checker_dir / "checker")], checker_dir, cached_binary=cached)
-        return ExecutionResult(
-            status="system_error",
-            message=f"unsupported checker file: {filename}",
-        )
+        resources = []
+        for resource in package_files:
+            if resource.get("role") == "package-resource":
+                name = Path(resource.get("original_filename") or resource["storage_key"]).name
+                value = self._package_file_bytes(resource)
+                resources.append((name, value))
+                (checker_dir/name).write_bytes(value)
+        filename = Path(item.get("original_filename") or profile["sourceName"]).name
+        content = self._package_file_bytes(item)
+        if profile["artifact"] == "executable":
+            self.checker_cache.prune()
+            with self.checker_cache.lease():
+                cached = self._ensure_cached_checker_binary(filename, Path(filename).suffix, content, resources, language=language)
+                if isinstance(cached, ExecutionResult):
+                    return cached
+                shutil.copy2(cached, checker_dir/"checker")
+            self.checker_cache.prune()
+            return PreparedChecker([str(checker_dir/"checker")], checker_dir, cached_binary=cached, language=language)
+        entrypoint = Path(filename).stem
+        if profile["artifact"] == "classes":
+            text = content.decode("utf-8-sig")
+            match = re.search(r"public\s+(?:final\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)", text)
+            name = match.group(1) if match else entrypoint
+            package = re.search(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", text, re.M)
+            filename = name + ".java"
+            entrypoint = (package.group(1) + "." if package else "") + name
+        plan = compilation_plan(language, checker_dir, source_name=filename, entrypoint=entrypoint)
+        plan.source.write_bytes(content)
+        prepare_compiler_files(plan)
+        if plan.compile:
+            compile_command = [*plan.compile, "-d", str(checker_dir)] if profile["artifact"] == "classes" else plan.compile
+            with compiler_workspace(plan):
+                compiled = self._run_compiler(compile_command, checker_dir, environment=plan.environment,
+                                              timeout_seconds=plan.timeout_seconds, artifact_plan=plan)
+            if compiled.returncode != 0 or getattr(compiled, "execution_error", None) or not python_bytecode_ready(language, checker_dir, plan.source.name):
+                return ExecutionResult("system_error", "checker compile failed: " + self._compiler_message(compiled))
+        return PreparedChecker(plan.run, checker_dir, language=language)
 
     def _checker_cache_key_from_storage(self, checker_storage_key: str, resource_storage_keys: list[str]) -> str:
         digest = hashlib.sha256()
+        digest.update(CATALOG_DIGEST.encode())
         digest.update(checker_storage_key.encode("utf-8"))
         for item in resource_storage_keys:
             digest.update(item.encode("utf-8"))
@@ -736,8 +946,12 @@ class JudgeExecutor:
         suffix: str,
         checker_bytes: bytes,
         resource_blobs: list[tuple[str, bytes]],
+        language: str | None = None,
     ) -> Path | ExecutionResult:
+        language = language or ("c11" if suffix == ".c" else "cpp17")
         digest = hashlib.sha256()
+        digest.update(CATALOG_DIGEST.encode())
+        digest.update(runtime_profile_id(language).encode())
         digest.update(filename.encode("utf-8"))
         digest.update(suffix.encode("utf-8"))
         digest.update(checker_bytes)
@@ -753,29 +967,28 @@ class JudgeExecutor:
         with (cache_dir / ".compile.lock").open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if binary_path.is_file():
+                self.checker_cache.touch(cache_dir)
                 return binary_path
             with tempfile.TemporaryDirectory(prefix=".build-", dir=cache_dir) as temporary:
                 build_dir = Path(temporary)
                 (build_dir / filename).write_bytes(checker_bytes)
                 for resource_name, resource_bytes in resource_blobs:
                     (build_dir / resource_name).write_bytes(resource_bytes)
-                if suffix in {".cpp", ".cc", ".cxx"}:
-                    compile_cmd = ["/usr/bin/g++", "-B/usr/bin", "-std=c++17", "-O2", filename, "-o", "checker"]
-                elif suffix == ".c":
-                    compile_cmd = ["/usr/bin/gcc", "-B/usr/bin", "-std=c99", "-O2", filename, "-o", "checker"]
-                else:
-                    return ExecutionResult(status="system_error", message=f"unsupported checker file: {filename}")
-                compiled = self._run_compiler(compile_cmd, build_dir)
+                plan = compilation_plan(language, build_dir, source_name=filename, output_name="checker")
+                prepare_compiler_files(plan)
+                compiled = self._run_compiler(plan.compile, build_dir, environment=plan.environment,
+                                              timeout_seconds=plan.timeout_seconds, artifact_plan=plan)
                 if compiled.returncode != 0:
                     return ExecutionResult(
                         status="system_error",
-                        message="checker compile failed: " + (compiled.stderr or compiled.stdout)[-4000:],
+                        message="checker compile failed: " + self._compiler_message(compiled),
                     )
                 built = build_dir / "checker"
                 if not built.exists() or not stat.S_ISREG(built.lstat().st_mode):
                     return ExecutionResult(status="system_error", message="checker compile failed: checker binary missing")
                 built.chmod(0o755)
                 os.replace(built, binary_path)
+                self.checker_cache.touch(cache_dir)
                 return binary_path
 
     def _run_checker(
@@ -796,22 +1009,37 @@ class JudgeExecutor:
         input_path = case_dir / "input.txt"
         expected_path = case_dir / "expected.txt"
         actual_path = case_dir / "actual.txt"
-        input_path.write_text(input_text, encoding="utf-8")
-        expected_path.write_text(expected, encoding="utf-8")
-        actual_path.write_text(actual, encoding="utf-8")
-        completed = self._run_command(
+        input_path.write_text(input_text, encoding="utf-8", errors="surrogateescape")
+        expected_path.write_text(expected, encoding="utf-8", errors="surrogateescape")
+        # Preserve arbitrary participant bytes for a typed custom checker.
+        actual_path.write_text(actual, encoding="utf-8", errors="surrogateescape")
+        diagnostic_runner = copy.copy(self)
+        diagnostic_runner.text_capture_limit_bytes = 16 * 1024
+        diagnostic_runner.text_capture_tail = True
+        completed = diagnostic_runner._run_command(
             # testlib checker convention:
             # argv[1]=input, argv[2]=participant output, argv[3]=jury(answer) output
             checker.command + [str(input_path), str(actual_path), str(expected_path)],
             checker.cwd,
             timeout_seconds=10,
+            environment=execution_environment(checker.language, checker.cwd),
             sandbox_mode_override=self.checker_sandbox_mode,
             sandbox_container_id=sandbox_container_id,
         )
+        if getattr(completed, "execution_error", None):
+            return ExecutionResult(
+                status="system_error",
+                message=f"checker execution failed on testcase {order}: {completed.execution_error}",
+                failed_testcase_order=order,
+            )
         if completed.returncode == 0:
             return None
         detail = (completed.stderr or completed.stdout or f"checker rejected testcase {order}")[-4000:]
-        if strict_errors and completed.returncode not in {1, 2}:
+        # Testlib FAIL (3), unsupported points (7), signals, missing runtimes
+        # and sandbox timeouts describe the checker, not the submitted answer.
+        # Keep existing ICPC dirt/unexpected-EOF rejection semantics.
+        rejection_codes = {1, 2} if strict_errors else {1, 2, 4, 8}
+        if completed.returncode not in rejection_codes:
             guidance = " 부분 점수 Checker 대신 테스트·서브태스크의 고정 배점을 사용하세요." if completed.returncode == 7 else ""
             return ExecutionResult(
                 status="system_error",
@@ -834,7 +1062,7 @@ class JudgeExecutor:
             url,
             storage_key,
             timeout=settings.object_read_timeout_seconds,
-        ).decode("utf-8-sig")
+        ).decode("utf-8-sig", errors="surrogateescape")
 
     def _normalize_input_text(self, text: str) -> str:
         # Some uploaded testcase files include invisible characters (BOM/NBSP)
@@ -872,25 +1100,34 @@ class JudgeExecutor:
     def _snippet(self, text: str, limit: int = 2000) -> str:
         normalized = text.replace("\r\n", "\n")
         if len(normalized) <= limit:
-            return normalized
-        return f"{normalized[:limit]}\n...(truncated {len(normalized) - limit} chars)"
+            return re.sub(r"[\ud800-\udfff]", "\ufffd", normalized)
+        prefix = re.sub(r"[\ud800-\udfff]", "\ufffd", normalized[:limit])
+        return f"{prefix}\n...(truncated {len(normalized) - limit} chars)"
 
-    def _read_object_bytes(self, url: str | None, storage_key: str, timeout: float = 20) -> bytes:
-        if url:
+    def _read_object_bytes(self, url: str | None, storage_key: str, timeout: float = 20,
+                           max_bytes: int = DEFAULT_OUTPUT_LIMIT_BYTES) -> bytes:
+        def bounded_read(source):
             deadline = time.monotonic() + timeout
-            chunks: list[bytes] = []
+            buffer = io.BytesIO()
+            while True:
+                self._check_cancelled()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"object read exceeded {timeout:.1f}s")
+                chunk = source.read(min(1024 * 1024, max_bytes + 1 - buffer.tell()))
+                if not chunk:
+                    return buffer.getvalue()
+                buffer.write(chunk)
+                if buffer.tell() > max_bytes:
+                    raise ValueError("judge artifact exceeds file limit")
+
+        if url:
             with urlopen(self._absolute_url(url), timeout=timeout) as response:
-                while True:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"object read exceeded {timeout:.1f}s: {storage_key or url}")
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        return b"".join(chunks)
-                    chunks.append(chunk)
+                return bounded_read(response)
         path = Path(storage_key)
         if not path.is_absolute():
             path = self.work_root / "objects" / storage_key
-        return path.read_bytes()
+        with path.open('rb') as source:
+            return bounded_read(source)
 
     def _absolute_url(self, url: str) -> str:
         return resolve_object_url(
@@ -985,24 +1222,24 @@ class JudgeExecutor:
         sandbox_container_id: str | None = None,
         sandbox_mount_root: Path | None = None,
         memory_limit_mb: int | None = None,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         mode = sandbox_mode_override or self.sandbox_mode
         if mode == "isolate":
-            return self._run_isolate_command(
-                command,
-                cwd,
-                timeout_seconds,
-                stdin,
-                sandbox_mount_root or cwd,
-                memory_limit_mb or settings.sandbox_memory_mb,
-            )
+            memory_mb = memory_limit_mb or settings.sandbox_memory_mb
+            with self._memory_stage(memory_mb + 512):
+                return self._run_isolate_command(
+                    command, cwd, timeout_seconds, stdin,
+                    sandbox_mount_root or cwd, memory_mb,
+                    environment=environment,
+                )
         effective_command = command
         watchdog_timeout_seconds = timeout_seconds
         cwd.mkdir(parents=True, exist_ok=True)
         stdin_file = tempfile.TemporaryFile()
         stdout_file = tempfile.TemporaryFile()
         stderr_file = tempfile.TemporaryFile()
-        stdin_file.write(stdin.encode("utf-8"))
+        stdin_file.write(stdin.encode("utf-8", errors="surrogateescape"))
         stdin_file.seek(0)
         deadline = time.monotonic() + watchdog_timeout_seconds
         started_at = time.monotonic()
@@ -1017,6 +1254,7 @@ class JudgeExecutor:
                 stdin=stdin_file,
                 stdout=stdout_file,
                 stderr=stderr_file,
+                env={**os.environ, **environment} if environment is not None else None,
                 preexec_fn=self._local_resource_limits(
                     memory_limit_mb or settings.sandbox_memory_mb,
                 )
@@ -1062,13 +1300,115 @@ class JudgeExecutor:
         stdin: str,
         mount_root: Path,
         memory_limit_mb: int,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if self.cpu_pool:
-            with self.cpu_pool.lease() as (box_id, _):
-                return self._run_isolate_box(command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb, box_id)
-        return self._run_isolate_box(command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb, self._next_isolate_box_id())
+            with self.cpu_pool.lease(cancelled=getattr(self, "_cancelled", None)) as (box_id, _):
+                return self._run_isolate_box(command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb, box_id, environment=environment)
+        return self._run_isolate_box(command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb, self._next_isolate_box_id(), environment=environment)
+
+    def _memory_stage(self, required_mib):
+        if self.sandbox_mode != "isolate":
+            return nullcontext()
+        pool = MemoryPool(self.work_root / "memory-leases",
+                          physical_budget_mib(settings.memory_budget_mb))
+        return pool.stage(required_mib, cancelled=getattr(self, "_cancelled", None))
+
+    def _check_cancelled(self):
+        check_healthy()
+        if getattr(self, "_cancelled", None) and self._cancelled():
+            raise CancelledError("native judge lease was revoked")
+
+    def _run_interruptible_isolate(self, command, *, timeout, check=False, **kwargs):
+        if getattr(self, "_cancelled", None) is None:
+            return subprocess.run(command, timeout=timeout, check=check, **kwargs)
+        self._check_cancelled()
+        process = subprocess.Popen(command, start_new_session=True, **kwargs)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                self._check_cancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(.1, remaining))
+                    completed = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+                    if check:
+                        completed.check_returncode()
+                    return completed
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                # Terminating the Isolate keeper lets its signal handler reap
+                # the sandbox. The box cleanup below remains unconditional.
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=2)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait(timeout=2)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
 
     def _run_isolate_box(
+        self, command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb,
+        box_id, environment=None,
+    ):
+        self._check_cancelled()
+        arena = None
+        preserve = False
+        plan = getattr(self, "_compiler_plan", None)
+        try:
+            arena = TaskFilesystem.create(self.work_root / ".taskfs",
+                extra_reserved_bytes=4*1024**3 if plan is not None else 1024**3)
+            arena.mount_shm(native_shm_bytes())
+            mount_root.mkdir(parents=True, exist_ok=True)
+            immutable = (Path("/opt/zoj/toolchains"), Path("/usr/local/lib/zoj-jdk"),
+                         Path("/usr/local/lib/zoj-python311"))
+            stage_tree(mount_root, arena.work, command=command, immutable_roots=immutable)
+            # A configured /tmp work root needs its inside mountpoint to exist
+            # within the replacement /tmp; Isolate never creates descendants
+            # in an already-bound directory.
+            for inside, outside in [(Path('/tmp'), arena.tmp), (Path('/box'), arena.box)]:
+                if inside in mount_root.parents:
+                    (outside / mount_root.relative_to(inside)).mkdir(parents=True, exist_ok=True)
+            # Original inside paths retain __FILE__, compiler argv and env
+            # semantics. Only the outside bind source changes to finite disk.
+            completed = self._run_isolate_box_in_arena(
+                command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb,
+                box_id, environment=environment, arena=arena)
+            if plan is not None and completed.returncode == 0 and not getattr(completed, "execution_error", None):
+                try:
+                    export_compiler_artifacts(arena.work, mount_root, plan,
+                                              per_file_bytes=self.output_limit_bytes)
+                except CompilerArtifactLimit as error:
+                    completed.returncode = 1
+                    completed.stderr = str(error)
+            return completed
+        except TaskFSCapacityError:
+            raise  # Admission retry; never a participant CE/RE/SE verdict.
+        except WorkerUnhealthyError:
+            preserve = True
+            raise
+        except TaskFSError as error:
+            preserve = True
+            quarantine("native_taskfs_infrastructure: " + type(error).__name__)
+            raise WorkerUnhealthyError("Native taskFS identity or setup is unconfirmed") from error
+        finally:
+            if arena is not None and not preserve:
+                try:
+                    arena.close()
+                except TaskFSCleanupError as error:
+                    quarantine("native_taskfs_cleanup_unconfirmed")
+                    raise WorkerUnhealthyError("Native taskFS cleanup is unconfirmed") from error
+
+    def _run_isolate_box_in_arena(
         self,
         command: list[str],
         cwd: Path,
@@ -1077,6 +1417,8 @@ class JudgeExecutor:
         mount_root: Path,
         memory_limit_mb: int,
         box_id: int,
+        environment: dict[str, str] | None = None,
+        arena=None,
     ) -> subprocess.CompletedProcess[str]:
         cwd.mkdir(parents=True, exist_ok=True)
         mount_root.mkdir(parents=True, exist_ok=True)
@@ -1084,13 +1426,13 @@ class JudgeExecutor:
         meta_dir = tempfile.TemporaryDirectory(prefix="zoj-isolate-meta-")
         meta_path = Path(meta_dir.name) / "meta.txt"
         stdin_file = tempfile.TemporaryFile()
-        stdout_file = tempfile.TemporaryFile()
-        stderr_file = tempfile.TemporaryFile()
-        stdin_file.write(stdin.encode("utf-8"))
+        stdout_file = tempfile.TemporaryFile(dir=arena.streams)
+        stderr_file = tempfile.TemporaryFile(dir=arena.streams)
+        stdin_file.write(stdin.encode("utf-8", errors="surrogateescape"))
         stdin_file.seek(0)
         started_at = time.monotonic()
         try:
-            init = subprocess.run(
+            init = self._run_interruptible_isolate(
                 ["/usr/bin/isolate", "--cg", f"--box-id={box_id}", "--init"],
                 text=True,
                 stdout=subprocess.PIPE,
@@ -1099,8 +1441,17 @@ class JudgeExecutor:
                 check=False,
             )
             if init.returncode != 0:
-                return subprocess.CompletedProcess(command, init.returncode, init.stdout, init.stderr)
+                failed = subprocess.CompletedProcess(command, init.returncode, init.stdout, init.stderr)
+                failed.execution_error = f"isolate:init failed (exit {init.returncode})"
+                failed.execution_stage = "isolate:init"
+                return failed
 
+            # Isolate changes UID before uploaded code reopens /dev/stdin/out.
+            # These inodes are private, unlinked TemporaryFiles: change only
+            # the inherited stream access, without exposing a filesystem path.
+            os.fchmod(stdin_file.fileno(), 0o444)
+            os.fchmod(stdout_file.fileno(), 0o666)
+            os.fchmod(stderr_file.fileno(), 0o666)
             effective_command = self._command_with_runtime_limits(command, memory_limit_mb)
             wall_time_seconds = self._isolate_wall_time_seconds(timeout_seconds)
             run_command = [
@@ -1119,16 +1470,20 @@ class JudgeExecutor:
                 f"--fsize={self.output_limit_bytes // 1024 + 1}",
                 f"--processes={settings.sandbox_pids_limit}",
                 *self._isolate_system_dir_args(command),
-                f"--dir={mount_root}={mount_root}:rw",
+                f"--dir={mount_root}={arena.work}:rw",
+                f"--dir=/box={arena.box}:rw",
+                f"--dir=/tmp={arena.tmp}:rw",
+                f"--dir=/dev/shm={arena.shm}:rw",
                 f"--chdir={cwd}",
                 "--env=PATH=/usr/local/bin:/usr/bin:/bin",
                 "--env=LANG=C.UTF-8",
                 "--env=JAVA_TOOL_OPTIONS=",
+                *[f"--env={key}={value}" for key,value in (environment or {}).items()],
                 "--run",
                 "--",
                 *effective_command,
             ]
-            isolated = subprocess.run(
+            isolated = self._run_interruptible_isolate(
                 run_command,
                 stdin=stdin_file,
                 stdout=stdout_file,
@@ -1178,7 +1533,10 @@ class JudgeExecutor:
             completed.isolate_oom_killed = "cg-oom-killed" in meta
             return completed
         except FileNotFoundError as error:
-            return subprocess.CompletedProcess(command, 127, "", str(error))
+            failed = subprocess.CompletedProcess(command, 127, "", str(error))
+            failed.execution_error = "isolate:binary unavailable"
+            failed.execution_stage = "isolate:launch"
+            return failed
         except subprocess.TimeoutExpired:
             completed = self._completed_process(
                 command,
@@ -1195,19 +1553,12 @@ class JudgeExecutor:
             return completed
         finally:
             try:
-                subprocess.run(
-                    ["/usr/bin/isolate", "--cg", f"--box-id={box_id}", "--cleanup"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                )
-            except Exception:
-                pass
-            stdin_file.close()
-            stdout_file.close()
-            stderr_file.close()
-            meta_dir.cleanup()
+                cleanup_isolate_box(box_id)
+            finally:
+                stdin_file.close()
+                stdout_file.close()
+                stderr_file.close()
+                meta_dir.cleanup()
 
     def _next_isolate_box_id(self) -> int:
         count = max(1, settings.isolate_box_id_count)
@@ -1311,8 +1662,13 @@ class JudgeExecutor:
 
         command = list(completed.args) if isinstance(completed.args, list) else []
         executable = Path(str(command[0])).name if command else ""
-        if executable in {"pypy3", "python3", "python3.11", "python3.13"}:
+        if executable in {"pypy3", "python3", "python3.11", "python3.13", "python3.14"}:
             return bool(re.search(r"(?m)^MemoryError(?::.*)?$", completed.stderr or "")) or "Fatal RPython error: out of memory" in (completed.stderr or "")
+        if executable in {"node", "Main"}:
+            text = (completed.stderr or "") + (completed.stdout or "")
+            markers = ("FATAL ERROR: Reached heap limit", "FATAL ERROR: Ineffective mark-compacts", "Out of memory.", "System.OutOfMemoryException")
+            if any(marker in text for marker in markers):
+                return True
         if executable != "java":
             return False
 
@@ -1340,7 +1696,10 @@ class JudgeExecutor:
             Path("/lib"),
             Path("/lib64"),
             Path("/usr"),
+            Path("/opt/zoj/toolchains"),
         ]
+        if executable in {"rustc", "go"}:
+            paths.append(Path("/etc/alternatives"))
         if executable in {"java", "javac"}:
             paths.extend(
                 [
@@ -1465,18 +1824,25 @@ class JudgeExecutor:
     ) -> ExecutionResult:
         return ExecutionResult(
             status,
-            message,
+            re.sub(r"[\ud800-\udfff]", "\ufffd", message) if message is not None else None,
             failed_testcase_order,
             runtime_ms=self._max_metric(runtime_ms, getattr(completed, "runtime_ms", None) if completed else None),
             memory_kb=self._max_metric(memory_kb, getattr(completed, "memory_kb", None) if completed else None),
         )
 
     def _read_limited_text(self, file) -> str:
-        file.seek(0)
-        data = file.read(self.output_limit_bytes)
+        limit = getattr(self, "text_capture_limit_bytes", self.output_limit_bytes)
+        if getattr(self, "text_capture_tail", False):
+            file.seek(0, 2)
+            file.seek(max(0, file.tell() - limit))
+        else:
+            file.seek(0)
+        data = file.read(limit)
         if isinstance(data, str):
             return data
-        return data.decode("utf-8", errors="replace")
+        # Keep invalid bytes distinct from an actual Unicode replacement
+        # character during judging. Only bounded display strings are sanitized.
+        return data.decode("utf-8", errors="surrogateescape")
 
     def _file_size(self, file) -> int:
         return os.fstat(file.fileno()).st_size

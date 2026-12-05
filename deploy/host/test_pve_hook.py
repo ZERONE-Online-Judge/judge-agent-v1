@@ -15,7 +15,7 @@ class Tests(unittest.TestCase):
    for name,value in [('thread_siblings_list',pair),('physical_package_id',str(a//32)),('core_id',str(a%32))]:self.write(f'sys/devices/system/cpu/cpu{c}/topology/{name}',value)
    for name,value in [('related_cpus',str(c)),('freqdomain_cpus',pair),('scaling_driver','acpi-cpufreq'),('scaling_min_freq','2000000'),('scaling_max_freq','2000000'),('boost','0'),('scaling_available_frequencies','2350000 2000000 1500000')]:self.write(f'sys/devices/system/cpu/cpu{c}/cpufreq/{name}',value)
   for vm,a in h.FIRST_CORE.items():self.vm(vm,a)
-  self.vm(131,7,template=True)
+  self.vm(131,h.FIRST_CORE[h.TEMPLATE_ALIAS],template=True)
   self.write('etc/pve/qemu-server/101.conf','name: main\ncores: 4\naffinity: 0,1,64,65\n')
   self.calls=[];self.affinity={tid:{5,6,69,70} for tid in range(400,407)}
  def tearDown(self):self.temp.cleanup()
@@ -31,6 +31,16 @@ class Tests(unittest.TestCase):
   for tid in self.affinity:(p/f'task/{tid}').mkdir(parents=True,exist_ok=True)
  def test_valid_preflight(self):
   g=self.guard();g.run(111,'preflight');self.assertEqual(g.maps[111],{0:70,1:6,2:5,3:69});self.assertEqual(len(g.all_judge_cpus),48);self.assertEqual(self.calls,[])
+ def test_balanced_numa_mapping_preserves_two_cores_and_smt_per_vm(self):
+  g=self.guard();g.validate(132)
+  self.assertEqual(g.maps[132],{0:104,1:40,2:39,3:103})
+  self.assertEqual(g.maps[133],{0:106,1:42,2:41,3:105})
+  self.assertEqual(g.maps[134],{0:108,1:44,2:43,3:107})
+  self.assertEqual([sum(first//32==node for first in h.FIRST_CORE.values()) for node in (0,1)],[6,6])
+  self.assertFalse({7,8,12,13,17,18,71,72,76,77,81,82}&g.all_judge_cpus)
+ def test_services_must_release_new_judge_smt_threads(self):
+  self.write('etc/pve/qemu-server/140.conf','cores: 4\naffinity: 43,107\n')
+  with self.assertRaisesRegex(ValueError,'overlaps'):self.guard().run(132,'preflight')
  def test_prestart_frequency(self):self.guard().run(111,'pre-start');self.assertEqual(self.calls,[])
  def test_boost_rejected(self):
   self.write('sys/devices/system/cpu/cpu69/cpufreq/boost','1')

@@ -1,7 +1,9 @@
+from catalog_test_fixtures import versioned
 from pathlib import Path
 import subprocess
 import time
 import pytest
+
 
 from app.executor import ExecutionResult, ExecutionTiming, JudgeExecutor, TestcaseRunResult as _TestcaseRunResult
 
@@ -9,14 +11,14 @@ from app.executor import ExecutionResult, ExecutionTiming, JudgeExecutor, Testca
 def test_python_submission_accepts(tmp_path: Path):
     executor = JudgeExecutor(tmp_path, sandbox_mode="local")
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-python",
             "submission": {
                 "submission_id": "submission-python",
                 "language": "python313",
                 "source_code": "print(42)",
             },
-        }
+        })
     )
 
     assert result.status == "accepted"
@@ -26,14 +28,14 @@ def test_python_submission_accepts(tmp_path: Path):
 def test_python_runtime_error(tmp_path: Path):
     executor = JudgeExecutor(tmp_path, sandbox_mode="local")
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-runtime",
             "submission": {
                 "submission_id": "submission-runtime",
                 "language": "python313",
                 "source_code": "raise RuntimeError('fail')",
             },
-        }
+        })
     )
 
     assert result.status == "runtime_error"
@@ -47,7 +49,7 @@ def test_python_testcase_accepts(tmp_path: Path):
 
     executor = JudgeExecutor(tmp_path, sandbox_mode="local")
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-testcase-accepted",
             "submission": {
                 "submission_id": "submission-testcase-accepted",
@@ -61,7 +63,7 @@ def test_python_testcase_accepts(tmp_path: Path):
                     "output_storage_key": str(output_path),
                 }
             ],
-        }
+        })
     )
 
     assert result.status == "accepted"
@@ -76,7 +78,7 @@ def test_python_testcase_wrong_answer(tmp_path: Path):
 
     executor = JudgeExecutor(tmp_path, sandbox_mode="local")
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-testcase-wrong-answer",
             "submission": {
                 "submission_id": "submission-testcase-wrong-answer",
@@ -90,7 +92,7 @@ def test_python_testcase_wrong_answer(tmp_path: Path):
                     "output_storage_key": str(output_path),
                 }
             ],
-        }
+        })
     )
 
     assert result.status == "wrong_answer"
@@ -104,7 +106,7 @@ def test_python_testcase_reads_file_url(tmp_path: Path):
 
     executor = JudgeExecutor(tmp_path, sandbox_mode="local")
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-testcase-file-url",
             "submission": {
                 "submission_id": "submission-testcase-file-url",
@@ -120,7 +122,7 @@ def test_python_testcase_reads_file_url(tmp_path: Path):
                     "output_url": output_path.as_uri(),
                 }
             ],
-        }
+        })
     )
 
     assert result.status == "accepted"
@@ -134,7 +136,7 @@ def test_testcase_uses_problem_time_limit(tmp_path: Path):
 
     executor = JudgeExecutor(tmp_path, sandbox_mode="local")
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-timeout",
             "problem": {"time_limit_ms": 100},
             "submission": {
@@ -149,7 +151,7 @@ def test_testcase_uses_problem_time_limit(tmp_path: Path):
                     "output_storage_key": str(output_path),
                 }
             ],
-        }
+        })
     )
 
     assert result.status == "time_limit_exceeded"
@@ -168,7 +170,7 @@ def test_testcase_progress_callback_reports_completed_cases(tmp_path: Path):
     progress_events: list[tuple[str, int | None, int | None]] = []
     executor = JudgeExecutor(tmp_path, sandbox_mode="local")
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-progress",
             "problem": {"time_limit_ms": 1000},
             "submission": {
@@ -188,7 +190,7 @@ def test_testcase_progress_callback_reports_completed_cases(tmp_path: Path):
                     "output_storage_key": str(output_two),
                 },
             ],
-        },
+        }),
         progress=lambda status, current, total: progress_events.append((status, current, total)),
     )
 
@@ -215,7 +217,7 @@ def test_parallel_testcases_report_progress_by_completed_count(tmp_path: Path):
     progress_events: list[tuple[str, int | None, int | None]] = []
     executor = JudgeExecutor(tmp_path, sandbox_mode="local", testcase_parallelism=2)
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-parallel-progress",
             "problem": {"time_limit_ms": 1000},
             "submission": {
@@ -231,7 +233,7 @@ def test_parallel_testcases_report_progress_by_completed_count(tmp_path: Path):
                 }
                 for index, (input_path, output_path) in enumerate(zip(input_paths, output_paths), start=1)
             ],
-        },
+        }),
         progress=lambda status, current, total: progress_events.append((status, current, total)),
     )
 
@@ -266,7 +268,7 @@ def test_parallel_testcases_return_first_failing_display_order(tmp_path: Path):
 
     executor = JudgeExecutor(tmp_path, sandbox_mode="local", testcase_parallelism=3)
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-parallel-first-failure",
             "problem": {"time_limit_ms": 1000},
             "submission": {
@@ -275,7 +277,7 @@ def test_parallel_testcases_return_first_failing_display_order(tmp_path: Path):
                 "source_code": "print(input().strip())",
             },
             "testcases": testcases,
-        }
+        })
     )
 
     assert result.status == "wrong_answer"
@@ -403,7 +405,7 @@ def test_testcase_accepts_with_custom_checker(tmp_path: Path):
 
     executor = JudgeExecutor(tmp_path, sandbox_mode="local")
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-custom-checker",
             "problem": {"time_limit_ms": 1000},
             "submission": {
@@ -425,7 +427,7 @@ def test_testcase_accepts_with_custom_checker(tmp_path: Path):
                     "storage_key": str(checker_path),
                 }
             ],
-        }
+        })
     )
 
     assert result.status == "accepted"
@@ -434,24 +436,24 @@ def test_testcase_accepts_with_custom_checker(tmp_path: Path):
 def test_output_limit_exceeded(tmp_path: Path):
     executor = JudgeExecutor(tmp_path, sandbox_mode="local", output_limit_bytes=1024)
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-output-limit",
             "submission": {
                 "submission_id": "submission-output-limit",
                 "language": "python313",
                 "source_code": "print('x' * 5000)",
             },
-        }
+        })
     )
 
     assert result.status == "output_limit_exceeded"
 
 
 def test_program_exit_125_is_a_runtime_error_without_output_evidence(tmp_path):
-    result = JudgeExecutor(tmp_path, sandbox_mode="local").judge({
+    result = JudgeExecutor(tmp_path, sandbox_mode="local").judge(versioned({
         "judge_job_id": "program-exit-125",
         "submission": {"language": "python313", "source_code": "raise SystemExit(125)"},
-    })
+    }))
     assert result.status == "runtime_error"
 
 
@@ -583,13 +585,13 @@ def test_isolate_memory_verdict_uses_oom_evidence_not_exit_137(
         return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr("app.executor.subprocess.run", isolate)
-    result = executor.judge({
+    result = executor.judge(versioned({
         "judge_job_id": "oom-evidence",
         "submission": {"language": "cpp17", "source_code": "fixture", "submission_kind": "operator_test"},
         "problem": {"time_limit_ms": 1000, "memory_limit_mb": 128},
         "testcases": [{"display_order": 1, "input_text": "", "output_text": ""}],
         "collect_all_results": True,
-    })
+    }))
     assert result.status == expected
     assert message in (result.message or "")
     assert result.testcase_results[0]["final_status"] == expected
@@ -773,7 +775,7 @@ def test_language_time_limit_override_is_used_during_judging(tmp_path: Path):
 
     executor = JudgeExecutor(tmp_path, sandbox_mode="local")
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-language-timeout",
             "problem": {
                 "time_limit_ms": 2000,
@@ -793,7 +795,7 @@ def test_language_time_limit_override_is_used_during_judging(tmp_path: Path):
                     "output_storage_key": str(output_path),
                 }
             ],
-        }
+        })
     )
 
     assert result.status == "time_limit_exceeded"
@@ -810,6 +812,9 @@ def test_language_resource_overrides_are_passed_to_testcase_runner(tmp_path: Pat
             super().__init__(work_root, sandbox_mode="local")
             self.run_calls: list[tuple[float, int | None]] = []
 
+        def _prepare_command(self, job_dir, language, source_code):
+            return ["test-program"]
+
         def _run_command(
             self,
             command: list[str],
@@ -820,6 +825,7 @@ def test_language_resource_overrides_are_passed_to_testcase_runner(tmp_path: Pat
             sandbox_container_id: str | None = None,
             sandbox_mount_root: Path | None = None,
             memory_limit_mb: int | None = None,
+            **kwargs,
         ) -> subprocess.CompletedProcess[str]:
             self.run_calls.append((timeout_seconds, memory_limit_mb))
             completed = subprocess.CompletedProcess(command, 0, "42\n", "")
@@ -829,7 +835,7 @@ def test_language_resource_overrides_are_passed_to_testcase_runner(tmp_path: Pat
 
     executor = CapturingExecutor(tmp_path)
     result = executor.judge(
-        {
+        versioned({
             "judge_job_id": "job-language-resource-capture",
             "problem": {
                 "time_limit_ms": 2000,
@@ -851,11 +857,11 @@ def test_language_resource_overrides_are_passed_to_testcase_runner(tmp_path: Pat
                     "output_storage_key": str(output_path),
                 }
             ],
-        }
+        })
     )
 
     assert result.status == "accepted"
-    assert executor.run_calls == [(20, None), (0.75, 384)]
+    assert executor.run_calls == [(0.75, 384)]
 
 
 def test_other_language_overrides_do_not_replace_default_adjustments(tmp_path: Path):
@@ -904,7 +910,7 @@ def test_automatic_limits_reach_the_testcase_sandbox(tmp_path, language, seconds
         "testcases": [{"display_order": 1, "input_storage_key": str(input_file),
                        "output_storage_key": str(expected)}],
     }
-    assert executor.judge(job).status == "accepted"
+    assert executor.judge(versioned(job)).status == "accepted"
     assert executor.captured == (seconds, memory)
 
 
@@ -935,7 +941,7 @@ def test_java_command_gets_conservative_heap_limit(tmp_path: Path):
 
     assert "-Xmx384m" in command
     assert "-Xms32m" in command
-    assert "-Xss8m" in command
+    assert "-Xss512m" in command
     assert "-XX:ActiveProcessorCount=1" in command
     assert "-XX:+UseSerialGC" in command
 
@@ -998,14 +1004,16 @@ def test_isolate_mounts_java_symlink_chain(tmp_path: Path):
 
 
 @pytest.mark.parametrize('language,filename,compiler,interpreter', [
-    ('pypy3','main.py','pypy3','pypy3'),
-    ('kotlin','Main.kt','kotlinc','java'),
+    ('pypy3','Main.py','pypy3','pypy3'),
+    ('kotlin','Main.kt','kotlinc-jvm','java'),
 ])
 def test_zoj_languages_compile_before_running(tmp_path,monkeypatch,language,filename,compiler,interpreter):
     executor=JudgeExecutor(work_root=tmp_path)
     calls=[]
-    def compile_command(command,cwd):
+    def compile_command(command,cwd, **kwargs):
         calls.append(command)
+        (cwd/"__pycache__").mkdir(exist_ok=True)
+        (cwd/"__pycache__/Main.test.pyc").write_bytes(b"test compiler output")
         return subprocess.CompletedProcess(command,0,'','')
     monkeypatch.setattr(executor,'_run_compiler',compile_command)
     command=executor._prepare_command(tmp_path,language,'code')
@@ -1014,7 +1022,7 @@ def test_zoj_languages_compile_before_running(tmp_path,monkeypatch,language,file
     assert Path(command[0]).name==interpreter
     if language=='kotlin':
         runtime=executor._command_with_runtime_limits(command,256)
-        assert '-jar' in runtime and '-Xss8m' in runtime and '-Xmx192m' in runtime and '-Xms32m' in runtime
+        assert '-jar' in runtime and '-Xss512m' in runtime and '-Xmx192m' in runtime and '-Xms32m' in runtime
         assert executor._language_adjusted_time_limit_ms(language,1000)==3000
         assert executor._language_adjusted_memory_limit_mb(language,256)==528
 
@@ -1025,3 +1033,62 @@ def test_zoj_runtime_memory_failures_are_mle(tmp_path,interpreter):
     message='MemoryError\n' if interpreter.endswith('pypy3') else 'Could not reserve enough space for object heap'
     assert executor._is_memory_limit_result(subprocess.CompletedProcess([interpreter],1,'',message))
     assert not executor._is_memory_limit_result(subprocess.CompletedProcess([interpreter],1,'','Unrelated exception'))
+
+# The host interpreter/compiler only exercises verdict semantics here.
+# Exact catalog toolchains are exercised by the isolated staging harness.
+pytestmark = [pytest.mark.usefixtures("host_runtime_for_verdict_semantics"),
+              pytest.mark.usefixtures("simulated_taskfs")]
+
+
+
+def test_isolate_private_stdio_can_reopen_own_proc_fds_and_cleanup(tmp_path,monkeypatch):
+    import os
+    import stat
+    executor=JudgeExecutor(tmp_path,sandbox_mode="isolate")
+    descriptors=[]
+    def isolate(command,**kwargs):
+        if "--run" in command:
+            for stream,mode in [("stdin",0o444),("stdout",0o666),("stderr",0o666)]:
+                descriptor=kwargs[stream].fileno();descriptors.append(descriptor)
+                metadata=os.fstat(descriptor)
+                assert stat.S_ISREG(metadata.st_mode) and metadata.st_nlink==0
+                assert stat.S_IMODE(metadata.st_mode)==mode
+            # Node/TypeScript BOJ examples reopen /dev/stdin and /dev/stdout,
+            # which resolve to these private anonymous descriptors in Isolate.
+            with open(f"/proc/self/fd/{kwargs['stdin'].fileno()}","rb") as source:
+                assert source.read()==b"19 23\n"
+            with open(f"/proc/self/fd/{kwargs['stdout'].fileno()}","wb") as output:
+                output.write(b"42\n")
+            with open(f"/proc/self/fd/{kwargs['stderr'].fileno()}","wb") as error:
+                error.write(b"bounded diagnostic")
+            meta_path=next(value.split("=",1)[1] for value in command if value.startswith("--meta="))
+            Path(meta_path).write_text("time:0.001\ntime-wall:0.002\nexitcode:0\n")
+        return subprocess.CompletedProcess(command,0,"","")
+    monkeypatch.setattr("app.executor.subprocess.run",isolate)
+    result=executor._run_isolate_box(["fixture"],tmp_path,1.0,"19 23\n",tmp_path,128,0)
+    assert result.returncode==0 and result.stdout=="42\n" and result.stderr=="bounded diagnostic"
+    for descriptor in descriptors:
+        with pytest.raises(OSError):os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("missing_binary",[False,True])
+def test_compiler_sandbox_setup_failure_is_infrastructure_error(tmp_path,monkeypatch,missing_binary):
+    executor=JudgeExecutor(tmp_path,sandbox_mode="isolate")
+    def isolate(command,**kwargs):
+        if "--init" in command:
+            if missing_binary:raise FileNotFoundError("synthetic missing isolate")
+            return subprocess.CompletedProcess(command,2,"","synthetic init failure")
+        return subprocess.CompletedProcess(command,0,"","")
+    monkeypatch.setattr("app.executor.subprocess.run",isolate)
+    result=executor._prepare_command(tmp_path,"cpp17","int main(){}")
+    assert isinstance(result,ExecutionResult)
+    assert result.status=="system_error"
+    assert "isolate:" in result.message
+
+
+@pytest.mark.parametrize(("returncode","message"),[(124,"time limit exceeded"),(137,"memory limit exceeded"),(1,"syntax error")])
+def test_compiler_resource_and_source_failures_remain_compile_errors(tmp_path,monkeypatch,returncode,message):
+    executor=JudgeExecutor(tmp_path,sandbox_mode="isolate")
+    monkeypatch.setattr(executor,"_run_compiler",lambda *a,**k:subprocess.CompletedProcess(a[0],returncode,"",message))
+    result=executor._prepare_command(tmp_path,"cpp17","int main(){}")
+    assert result.status=="compile_error" and message in result.message

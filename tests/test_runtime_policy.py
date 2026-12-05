@@ -14,10 +14,10 @@ def test_java_and_kotlin_share_budget_and_preserve_entrypoints():
     for memory, heap in [(16, 8), (128, 64), (256, 192), (1024, 768)]:
         for entry in [["-cp", "/work", "Main"], ["-jar", "/work/program.jar"]]:
             args = with_runtime_limits(["java", *entry], memory)
-            assert args[0] == JAVA and args[-len(entry):] == entry
+            assert args[0] == "java" and args[-len(entry):] == entry
             assert f"-Xmx{heap}m" in args
             assert f"-Xms{min(32, heap)}m" in args
-            assert "-Xss8m" in args and "-XX:ActiveProcessorCount=1" in args
+            assert "-Xss512m" in args and "-XX:ActiveProcessorCount=1" in args
             assert args == with_runtime_limits(args, memory)
 
 
@@ -34,7 +34,7 @@ def test_cached_legacy_jvm_flags_are_replaced():
 def test_python_variants_check_syntax_before_execution(tmp_path, monkeypatch, language, binary):
     executor = JudgeExecutor(tmp_path, sandbox_mode="isolate")
     commands = []
-    def compiler(command, cwd):
+    def compiler(command, cwd, **kwargs):
         commands.append(command)
         return subprocess.CompletedProcess(command, 1, "", "SyntaxError: invalid syntax")
     monkeypatch.setattr(executor, "_run_compiler", compiler)
