@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, PROFILES, TOOLS, profile_for_language, assert_assignment_profile, bundle_profile
 
 POLICY = CATALOG_ID
+GO_CONFIG_HOME = "/opt/zoj/toolchains/go-config"
 JAVA = TOOLS["java21"]
 JAVAC = TOOLS["javac21"]
 PYTHON = TOOLS["python311"]
@@ -25,8 +26,16 @@ def verify_go_cache_helper(installed=None):
         raise RuntimeError("Installed private Go cache helper does not match this executor")
 
 
+def verify_go_telemetry_config(config_home=GO_CONFIG_HOME):
+    mode = Path(config_home) / "go" / "telemetry" / "mode"
+    if (not mode.is_file() or mode.is_symlink() or not mode.stat().st_mode & 0o004
+            or not re.fullmatch(r"off(?: \d{4}-\d{2}-\d{2})?\s*", mode.read_text(encoding="ascii"))):
+        raise RuntimeError("Pinned Go telemetry configuration must be officially off")
+
+
 def runtime_fingerprint():
     verify_go_cache_helper()
+    verify_go_telemetry_config()
     versions = []
     for name, executable in sorted(TOOLS.items()):
         option = "version" if name == "go" else "-version" if name.startswith(("java", "kotlin")) else "--version"
@@ -101,6 +110,7 @@ def execution_environment(language, workdir):
     if profile["compiler"] == "go":
         env.update(GOPROXY="off", GOSUMDB="off", GOTOOLCHAIN="local", GO111MODULE="off",
                    GOCACHE=str(Path(workdir)/".go-cache"), GOTMPDIR=str(workdir),
+                   XDG_CONFIG_HOME=GO_CONFIG_HOME,
                    GOCACHEPROG=PYTHON+" /usr/local/lib/zoj-go-cache-prog.py")
     if profile["artifact"] == "directory":
         env.update(DOTNET_ROOT=str(Path(TOOLS["dotnet"]).parent), DOTNET_CLI_TELEMETRY_OPTOUT="1",

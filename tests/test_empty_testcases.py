@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.executor import JudgeExecutor, ExecutionResult
+from app.judge_catalog import CATALOG_ID, CATALOG_DIGEST
 
 
 @pytest.mark.parametrize('job_fields', [
@@ -30,14 +31,14 @@ def test_empty_test_based_job_fails_before_compile_or_execution(tmp_path, monkey
     assert not (tmp_path/'empty').exists()
 
 
-def test_bundle_hydration_can_supply_a_nonempty_suite(tmp_path, monkeypatch):
+def test_bundle_hydration_can_fill_the_authenticated_nonempty_suite(tmp_path, monkeypatch):
     executor = JudgeExecutor(tmp_path, sandbox_mode='local')
-    case = {'display_order': 1, 'input_text': '', 'output_text': '42\n'}
-    monkeypatch.setattr(executor, '_read_object_bytes', lambda *a, **kw: json.dumps({'testcases': [case]}).encode())
+    case = {'display_order': 1, 'input_storage_key': 'input', 'output_storage_key': 'expected', 'input_text': '', 'output_text': '42\n'}
+    monkeypatch.setattr(executor, '_read_object_bytes', lambda *a, **kw: json.dumps({'catalog_id': CATALOG_ID, 'catalog_digest': CATALOG_DIGEST, 'testcases': [case]}).encode())
     monkeypatch.setattr(executor, '_prepare_command', lambda *a: ['program'])
     run = Mock(return_value=ExecutionResult('accepted'))
     monkeypatch.setattr(executor, '_run_testcases', run)
-    result = executor.judge(versioned({'judge_job_id': 'hydrated', 'bundle_url': 'fixture://suite', 'testcases': [],
+    result = executor.judge(versioned({'judge_job_id': 'hydrated', 'bundle_url': 'fixture://suite', 'testcases': [{'display_order': 1, 'input_storage_key': 'input', 'output_storage_key': 'expected'}],
                              'submission': {'language': 'python313', 'source_code': 'print(42)'}}))
     assert result.status == 'accepted' and run.call_args.args[3] == [case]
 

@@ -29,10 +29,16 @@ services:
       - /sys/fs/cgroup:/sys/fs/cgroup:rw
       - /run/isolate:/run/isolate:rw
     privileged: true
+    init: true
     pids_limit: 1024
     cgroup: host
     mem_limit: ${JUDGE_AGENT_CONTAINER_MEMORY:-20g}
     cpus: ${JUDGE_AGENT_CONTAINER_CPUS:-10}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   editor-runtime:

@@ -152,7 +152,7 @@ def test_startup_cleanup_removes_only_own_labelled_editor_runs(monkeypatch):
     calls=[]
     def execute(args,**kw):
         calls.append(args)
-        return SimpleNamespace(stdout='a'*12+'\ninvalid-id\n',returncode=0)
+        return SimpleNamespace(stdout='a'*12+'\n',returncode=0)
     monkeypatch.setattr(editor_executor.subprocess,'run',execute)
     editor_executor.cleanup_editor_containers('approved-node')
     assert calls[0]==['docker','ps','-aq','--filter','label=zoj.editor.node=approved-node','--filter','name=zoj-editor-task-']

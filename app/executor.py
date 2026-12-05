@@ -28,12 +28,12 @@ from collections.abc import Callable
 from app.settings import DEFAULT_OUTPUT_LIMIT_BYTES, settings
 from app.cpu_pool import production_pool
 from app.checker_cache import CheckerCache
-from app.memory_pool import MemoryPool, physical_budget_mib
+from app.memory_pool import MemoryPool, physical_budget_mib, check_healthy
 from app.workspace_registry import WorkspaceRegistry
 from contextlib import nullcontext
 from app.runtime_policy import (JAVA, JAVAC, PYTHON, jvm_heap_mb, with_runtime_limits,
     compilation_plan, prepare_compiler_files, execution_environment, compiler_artifact_allowed, python_bytecode_ready, compiler_workspace)
-from app.judge_catalog import CATALOG_DIGEST, TIME, MEMORY, assert_assignment_profile, profile_for_language, runtime_profile_id
+from app.judge_catalog import CATALOG_ID, CATALOG_DIGEST, TIME, MEMORY, assert_assignment_profile, profile_for_language, runtime_profile_id
 from app.object_urls import resolve_object_url
 
 
@@ -218,16 +218,95 @@ class JudgeExecutor:
                 raise ValueError("inline bundle exceeds memory budget")
             self._check_cancelled()
             payload = json.loads(raw)
-            if isinstance(payload.get("testcases"), list):
-                job["testcases"] = payload["testcases"]
-            if isinstance(payload.get("package_files"), list):
-                job["package_files"] = payload["package_files"]
+            assert_assignment_profile(job)
+            if (payload.get("catalog_id") != CATALOG_ID
+                    or payload.get("catalog_digest") != CATALOG_DIGEST
+                    or ("runtime_profile_id" in payload
+                        and payload["runtime_profile_id"] != job["runtime_profile_id"])):
+                raise ValueError("optional bundle runtime profile is stale")
+            for field, keys in (("problem", ("problem_id",)), ("testcase_set", ("testcase_set_id", "version"))):
+                if isinstance(job.get(field), dict) and isinstance(payload.get(field), dict):
+                    if any(job[field].get(key) != payload[field].get(key) for key in keys if job[field].get(key) is not None):
+                        raise ValueError("optional bundle problem version differs")
+            # Validate the whole optimization before publishing any replacement.
+            # Original signed URLs/storage keys remain authoritative and intact.
+            cases = self._bundle_testcases(testcases, payload.get("testcases"))
+            assets = (self._bundle_package_files(job.get("package_files") or [], payload["package_files"])
+                      if "package_files" in payload else job.get("package_files") or [])
+            job["testcases"] = cases
+            if "package_files" in payload:
+                job["package_files"] = assets
         except CancelledError:
             raise
         except Exception as error:
             # fall back to per-object flow
             print(f"[judge-agent] bundle hydrate skipped: {type(error).__name__}", flush=True)
             return
+
+    @staticmethod
+    def _bundle_testcases(original, bundled):
+        if not isinstance(bundled, list) or len(original) != len(bundled):
+            raise ValueError("optional bundle testcase set differs")
+        if len({case.get("display_order") for case in original}) != len(original):
+            raise ValueError("original testcase identity is duplicated")
+        current = {}
+        for case in bundled:
+            order = case.get("display_order")
+            if type(order) is not int or order < 1 or order in current:
+                raise ValueError("optional bundle testcase identity is invalid")
+            current[order] = case
+        merged = []
+        for case in original:
+            item = current.get(case.get("display_order"))
+            if item is None:
+                raise ValueError("optional bundle testcase is missing")
+            for key in ("testcase_id", "testcase_set_id", "input_storage_key", "output_storage_key"):
+                if case.get(key) is not None and item.get(key) != case[key]:
+                    raise ValueError("optional bundle testcase reference differs")
+            for key in ("time_limit_ms_override", "memory_limit_mb_override"):
+                if case.get(key) != item.get(key):
+                    raise ValueError("optional bundle testcase limits differ")
+            for field in ("input_text", "output_text"):
+                if not isinstance(item.get(field), str) or (isinstance(case.get(field), str) and case[field] != item[field]):
+                    raise ValueError("optional bundle testcase bytes differ")
+            merged.append({**case, "input_text": item["input_text"], "output_text": item["output_text"]})
+        return merged
+
+    @staticmethod
+    def _bundle_package_files(original, bundled):
+        if not isinstance(bundled, list) or len(original) != len(bundled):
+            raise ValueError("optional bundle package file set differs")
+        def identity(item):
+            reference = item.get("storage_key") or item.get("asset_id") or item.get("sha256")
+            if not isinstance(reference, str) or not reference or not isinstance(item.get("role"), str):
+                raise ValueError("optional bundle asset identity is invalid")
+            return item["role"], reference
+        current = {}
+        for item in bundled:
+            key = identity(item)
+            if key in current:
+                raise ValueError("optional bundle asset identity is duplicated")
+            current[key] = item
+        merged = []
+        for asset in original:
+            item = current.get(identity(asset))
+            if item is None:
+                raise ValueError("optional bundle asset is missing")
+            for key in ("asset_id", "original_filename", "sha256", "version", "version_hash"):
+                if asset.get(key) is not None and item.get(key) != asset[key]:
+                    raise ValueError("optional bundle asset reference differs")
+            if asset["role"] == "checker":
+                for value in (asset, item):
+                    language = value.get("source_language")
+                    if not language or value.get("runtime_profile_id") != runtime_profile_id(language):
+                        raise ValueError("optional bundle checker is not profile-pinned")
+                if (item["source_language"], item["runtime_profile_id"]) != (asset["source_language"], asset["runtime_profile_id"]):
+                    raise ValueError("optional bundle checker profile differs")
+            content = base64.b64decode(item["inline_bytes_b64"], validate=True)
+            if asset.get("sha256") and hashlib.sha256(content).hexdigest() != asset["sha256"]:
+                raise ValueError("optional bundle asset checksum differs")
+            merged.append({**asset, "inline_bytes_b64": item["inline_bytes_b64"]})
+        return merged
 
     def _prepare_command(self, job_dir: Path, language: str, source_code: str) -> list[str] | ExecutionResult:
         self._check_cancelled()
@@ -1194,6 +1273,7 @@ class JudgeExecutor:
         return pool.stage(required_mib, cancelled=getattr(self, "_cancelled", None))
 
     def _check_cancelled(self):
+        check_healthy()
         if getattr(self, "_cancelled", None) and self._cancelled():
             raise CancelledError("native judge lease was revoked")
 

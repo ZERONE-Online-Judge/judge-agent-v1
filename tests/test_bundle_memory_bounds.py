@@ -9,6 +9,7 @@ import pytest
 
 from app import executor as module
 from app.executor import JudgeExecutor
+from app.judge_catalog import CATALOG_ID, CATALOG_DIGEST, assignment_profile
 
 
 def executor(tmp_path):
@@ -17,9 +18,9 @@ def executor(tmp_path):
 
 def test_small_gzip_bundle_keeps_the_optimization(tmp_path, monkeypatch):
     runner = executor(tmp_path)
-    case = {'display_order': 1, 'input_text': '', 'output_text': '42\n'}
-    monkeypatch.setattr(runner, '_read_object_bytes', lambda *a, **kw: gzip.compress(json.dumps({'testcases': [case]}).encode()))
-    job = {'bundle_url': 'private://bundle', 'testcases': []}
+    case = {'display_order': 1, 'input_storage_key': 'input', 'output_storage_key': 'expected', 'input_text': '', 'output_text': '42\n'}
+    monkeypatch.setattr(runner, '_read_object_bytes', lambda *a, **kw: gzip.compress(json.dumps({'catalog_id': CATALOG_ID, 'catalog_digest': CATALOG_DIGEST, 'testcases': [case]}).encode()))
+    job = {**assignment_profile('cpp17'), 'submission': {'language': 'cpp17'}, 'bundle_url': 'private://bundle', 'testcases': [{'display_order': 1, 'input_storage_key': 'input', 'output_storage_key': 'expected'}]}
     runner._hydrate_job_bundle(job)
     assert job['testcases'] == [case]
 

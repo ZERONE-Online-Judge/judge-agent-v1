@@ -122,7 +122,7 @@ class WorkspaceRegistry:
             raise ValueError("Invalid workspace marker")
         return self._path(self.root / value["name"], value["kind"])
 
-    def sweep(self):
+    def sweep(self, before_remove=None):
         """Remove marked inactive directories; preserve unknown legacy data."""
         result = {"removed": 0, "active": 0, "invalid": 0, "failed": 0}
         with self._gate():
@@ -140,6 +140,9 @@ class WorkspaceRegistry:
                         result["active"] += 1
                         continue
                     try:
+                        if before_remove is not None and before_remove(path) is not True:
+                            result["failed"] += 1
+                            continue
                         if path.exists():
                             if path.is_symlink() or not path.is_dir():
                                 raise ValueError("Workspace is not a directory")
@@ -147,6 +150,8 @@ class WorkspaceRegistry:
                         marker.unlink()
                         (self.directory / lock_name).unlink(missing_ok=True)
                         result["removed"] += 1
-                    except (OSError, ValueError):
+                    except Exception:
+                        # External-resource cleanup must fail closed too. Keep
+                        # this marker/lease path for a later verified retry.
                         result["failed"] += 1
         return result

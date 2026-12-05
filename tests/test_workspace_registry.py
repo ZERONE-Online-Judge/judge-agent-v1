@@ -162,3 +162,25 @@ def test_instance_fence_is_released_by_sigkill(tmp_path):
         if process.is_alive():
             process.kill()
             process.join(timeout=5)
+
+
+def test_external_cleanup_runs_only_under_inactive_workspace_lease(tmp_path):
+    registry = WorkspaceRegistry(tmp_path)
+    with registry.lease(tmp_path / "owned", "editor") as work:
+        work.mkdir()
+        assert registry.sweep(lambda _: pytest.fail("Active external resources touched"))["active"] == 1
+    observed = []
+    assert registry.sweep(lambda path: observed.append(path) or False)["failed"] == 1
+    assert observed == [work] and work.exists()
+    assert registry.sweep(lambda path: path == work)["removed"] == 1
+    assert not work.exists()
+
+
+def test_external_cleanup_exception_preserves_folder_and_marker(tmp_path):
+    registry = WorkspaceRegistry(tmp_path)
+    with registry.lease(tmp_path / "owned", "editor") as work:
+        work.mkdir()
+    def unavailable(_):
+        raise RuntimeError("Synthetic Docker daemon failure")
+    assert registry.sweep(unavailable)["failed"] == 1
+    assert work.is_dir() and len(list(registry.directory.glob("*.json"))) == 1

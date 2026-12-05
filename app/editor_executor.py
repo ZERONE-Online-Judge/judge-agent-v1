@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,12 +14,39 @@ from urllib.request import urlopen
 from uuid import uuid4
 from .editor_protocol import PROTOCOL, MAX_WIRE_BYTES, MAX_FILES_BYTES, unpack, validate_result, config as validate_config
 from .zip_safety import preflight_zip
-from .memory_pool import MemoryPool, physical_budget_mib
+from .memory_pool import MemoryPool, physical_budget_mib, WorkerUnhealthyError, quarantine, check_healthy
 from .workspace_registry import WorkspaceRegistry
 from .object_urls import resolve_object_url
 from .settings import settings
 from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, assert_assignment_profile, bundle_profile
 from .cpu_pool import production_pool
+
+
+class UnreapedEditorSandbox(WorkerUnhealthyError):
+    pass
+
+
+def remove_owned_editor_container(name):
+    try:
+        result = subprocess.run(['docker','rm','-fv',name], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=15)
+        if result.returncode == 0:
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # A start failure may never have created a container. Only a successful
+    # independent list proving absence can resolve a failed removal safely.
+    try:
+        selector = 'id='+name if re.fullmatch(r'[a-f0-9]{12,64}', name) else 'name=^/'+name+'$'
+        listed = subprocess.run(['docker','ps','-aq','--filter',selector],
+                                capture_output=True,text=True,timeout=10)
+        if listed.returncode == 0 and not listed.stdout.strip():
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    reason = 'editor_sandbox_cleanup_unconfirmed: '+name
+    quarantine(reason)  # Block new reservations before the old lease releases.
+    raise UnreapedEditorSandbox(reason)
 
 
 class EditorExecutor:
@@ -117,6 +145,7 @@ class EditorExecutor:
                 return self._run_payload(payload, cancelled)
 
     def _run_payload(self, payload, cancelled, cpu=None):
+        check_healthy()
         folder = settings.work_root / ("editor-task-" + uuid4().hex)
         with WorkspaceRegistry(settings.work_root).lease(folder, "editor"):
             folder.mkdir()
@@ -172,13 +201,15 @@ class EditorExecutor:
                     raise RuntimeError("Editor 격리 실행 환경 오류: " + (folder / "error.txt").read_bytes()[:4000].decode("utf-8", "replace"))
             return validate_result(result, config)
         finally:
-            subprocess.run(["docker", "rm", "-fv", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            if proc:
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+            try:
+                remove_owned_editor_container(name)
+            finally:
+                if proc:
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
 
 
 
@@ -188,8 +219,13 @@ def cleanup_editor_containers(node_name):
     try:
         result = subprocess.run(['docker', 'ps', '-aq', '--filter', 'label=zoj.editor.node='+node_name,
                                  '--filter', 'name=zoj-editor-task-'], capture_output=True, text=True, timeout=10)
+        if result.returncode != 0:
+            raise RuntimeError('owned editor container inventory unavailable')
         for identifier in result.stdout.split():
-            if re.fullmatch(r'[a-f0-9]{12,64}', identifier):
-                subprocess.run(['docker','rm','-fv',identifier], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        pass  # Legacy ZOJ judging can continue without an Editor Docker runtime.
+            if not re.fullmatch(r'[a-f0-9]{12,64}', identifier):
+                raise RuntimeError('owned editor container inventory is invalid')
+            remove_owned_editor_container(identifier)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+        reason = 'editor_startup_cleanup_unconfirmed: '+type(error).__name__
+        quarantine(reason)
+        raise UnreapedEditorSandbox(reason) from error

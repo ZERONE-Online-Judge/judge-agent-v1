@@ -13,6 +13,52 @@ from app.judge_catalog import assert_assignment_profile, bundle_profile, TOOLS
 from app.runtime_policy import python_bytecode_ready, python_compilation_source, assert_supervisor_profile
 from app.execution_protocol import config as validate_config, compiler_artifact_allowed, compiler_artifact_budget
 
+
+class ArtifactBudgetError(ValueError):
+    pass
+
+
+def collect_artifacts(run_dir, language, export_files):
+    artifacts, sizes = {}, {}
+    total = 0
+    budget = compiler_artifact_budget(language) if language else 32 * 1024**2
+
+    def include(relative, file, limit):
+        nonlocal total
+        info = file.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ArtifactBudgetError('Unsupported compiler artifact')
+        updated = total - sizes.get(relative, 0) + info.st_size
+        if (info.st_size > limit or updated > budget
+                or (relative not in artifacts and len(artifacts) >= 2000)):
+            raise ArtifactBudgetError('Execution artifact size or count limit exceeded')
+        artifacts[relative] = encoded(file, limit)
+        sizes[relative], total = info.st_size, updated
+
+    if language:
+        # Do not first collect an unbounded list of generated class files.
+        for file in run_dir.rglob('*'):
+            relative = str(file.relative_to(run_dir))
+            if compiler_artifact_allowed(language, relative) and file.is_file():
+                include(relative, file, 32 * 1024**2)
+    for relative in export_files:
+        file = run_dir / relative
+        if file.is_file() and not file.is_symlink():
+            include(relative, file, 16 * 1024**2)
+    return artifacts
+
+
+def retain_artifacts(result, run_dir, config):
+    language = config.get('compile_language') if result['status'] == 'ok' and result['exit_code'] == 0 else None
+    try:
+        result['artifacts'] = collect_artifacts(run_dir, language, config.get('export_files', []))
+    except ArtifactBudgetError as error:
+        # A program's generated files exceeding the wire contract are a
+        # resource outcome, not a crashed trusted supervisor or partial ZIP.
+        result.update(status='output-limit', exit_code=1, artifacts={}, stderr=str(error))
+    return result
+
+
 payload = json.load(sys.stdin)
 assert_supervisor_profile(payload, os.environ.get("ZOJ_EDITOR_RUNTIME_ROLE", "runtime"))
 config = validate_config(payload["config"])
@@ -202,25 +248,8 @@ def encoded(path, limit):
         return base64.b64encode(stream.read(limit)).decode("ascii")
 
 result["output_base64"] = encoded(output_path, output_bytes)
-artifacts = {}
-if config.get("compile_language") and result["status"] == "ok" and result["exit_code"] == 0:
-    language = config["compile_language"]
-    selected = [file for file in run_dir.rglob("*") if file.is_file()
-                and compiler_artifact_allowed(language, str(file.relative_to(run_dir)))]
-    total = 0
-    for file in selected:
-        if file.is_symlink() or not file.is_file():
-            raise RuntimeError("Invalid compiler artifact")
-        total += file.stat().st_size
-        if file.stat().st_size > 32*1024**2 or total > compiler_artifact_budget(language):
-            raise RuntimeError("Compiler artifact size limit")
-        artifacts[str(file.relative_to(run_dir))] = encoded(file, 32 * 1024 * 1024)
-for name in config.get("export_files", []):
-    file = run_dir / name
-    if file.is_file() and not file.is_symlink():
-        artifacts[name] = encoded(file, 16 * 1024 * 1024)
+retain_artifacts(result, run_dir, config)
 if config.get("compile_language") and result["status"] == "ok" and result["exit_code"] == 0 and not python_bytecode_ready(config["compile_language"], run_dir, python_compilation_source(config["command"])):
     result["exit_code"] = 1
     result["stderr"] = result["stderr"] or "Python bytecode was not produced"
-result["artifacts"] = artifacts
 print(json.dumps(result))

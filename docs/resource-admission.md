@@ -42,6 +42,14 @@ The content-addressed native checker cache is separately bounded: default
 locked builds are skipped. Active compiler workspaces can temporarily consume
 additional space beyond the published-cache budget.
 
+The agent Compose definition rotates Docker stdout/stderr logs at 10 MiB and
+keeps three files. This bounds verbose testcase logs independently of job and
+checker-cache cleanup. Existing containers acquire this policy on recreation;
+old logs are not manually truncated or removed by application startup.
+Docker's init process also reaps orphaned descendants, so a compiler helper
+that outlives its direct parent cannot accumulate zombies in the long-lived
+agent PID namespace. This complements sandbox termination and workspace GC.
+
 Per-file output limits and prompt case cleanup do not enforce aggregate disk
 bytes or inode quotas. The current ext4 work bind and Docker overlay do not
 have active user quotas. A hard aggregate policy requires a quota-enabled
@@ -52,3 +60,17 @@ Raw testcase input, expected output and participant output round-trip invalid
 UTF-8 through surrogateescape internally. Custom checkers receive original
 bytes. Only bounded display diagnostics replace undecodable characters. The
 existing BOM/NBSP input normalization policy is retained.
+
+If removal of an owned Editor container cannot be confirmed, the worker is
+quarantined before releasing its stage reservation. New memory/CPU work is
+blocked, the agent stops claiming, and the existing Core lease-expiry/retry
+policy owns reassignment. No participant verdict is inferred from Docker
+health. Local CLI and workspace cleanup still run when Docker removal fails.
+A restarted agent must confirm its owned-container inventory and cleanup
+before registration; it cannot clear quarantine by continuing the same loop.
+
+Go commands use the root-owned `/opt/zoj/toolchains/go-config` XDG config home.
+The image creates its telemetry mode with the official `go telemetry off`
+command. Runtime attestation requires a readable regular off-mode file before
+version probing. This prevents the ordinary tool probes from starting Go's
+telemetry sidecar without changing compiler versions or invocation flags.

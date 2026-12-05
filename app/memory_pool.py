@@ -10,8 +10,26 @@ import fcntl
 import math
 from pathlib import Path
 import time
+from threading import Event
 
 _active_reservation = ContextVar('zoj_memory_reservation', default=None)
+_unhealthy = Event()
+_unhealthy_reason = ""
+
+
+class WorkerUnhealthyError(RuntimeError):
+    pass
+
+
+def quarantine(reason):
+    global _unhealthy_reason
+    _unhealthy_reason = reason
+    _unhealthy.set()
+
+
+def check_healthy():
+    if _unhealthy.is_set():
+        raise WorkerUnhealthyError(_unhealthy_reason or 'worker resource cleanup is unconfirmed')
 
 
 class ResourceCapacityError(RuntimeError):
@@ -60,6 +78,7 @@ class MemoryPool:
 
     @contextmanager
     def lease(self, required_mib, cancelled=None):
+        check_healthy()
         need = math.ceil(required_mib/self.quantum_mib)
         if need < 1 or need > self.units:
             raise ResourceCapacityError(
@@ -68,6 +87,7 @@ class MemoryPool:
         held = []
         try:
             while True:
+                check_healthy()
                 if cancelled is not None and cancelled():
                     raise CancelledError('memory reservation wait was cancelled')
                 # Never keep a subset while waiting for another stage: this
@@ -84,6 +104,7 @@ class MemoryPool:
                         if len(held) == need:
                             break
                     if len(held) == need:
+                        check_healthy()
                         break
                     for token in held:
                         token.close()

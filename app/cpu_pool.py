@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import threading
 import time
+from app.memory_pool import check_healthy
 
 _config_lock = threading.Lock()
 
@@ -46,6 +47,7 @@ class CpuPool:
     def lease(self, cancelled=None):
         # flock also coordinates compiler, checker, Editor and agent processes.
         while True:
+            check_healthy()
             if cancelled is not None and cancelled():
                 raise CancelledError("CPU lease wait was cancelled")
             for index, cpu in enumerate(self.cpus):

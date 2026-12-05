@@ -13,6 +13,7 @@ from app.editor_protocol import PROTOCOL
 from app.log_forwarder import LogForwarder
 from app.settings import settings
 from app.workspace_registry import WorkspaceRegistry
+from app.memory_pool import WorkerUnhealthyError
 
 import subprocess
 
@@ -146,6 +147,11 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
                     raise
                 time.sleep(1)
         print(f"[judge-agent] reported {job['judge_job_id']} status={result.status}")
+    except WorkerUnhealthyError as error:
+        # No participant verdict is inferred from Docker/resource health.
+        # Stop lease renewal; Core retains ownership of expiry/retry policy.
+        print(f"[judge-agent] quarantined job={job['judge_job_id']}: {error}", flush=True)
+        raise
     except Exception as error:
         if lease_lost.is_set() or (isinstance(error, BackendError) and error.lease_lost):
             print(f"[judge-agent] stopped {job['judge_job_id']}: 채점 작업의 소유권을 잃어 결과 보고를 중단했습니다. {error}")
@@ -231,6 +237,10 @@ def _run_main() -> None:
                 for future in done:
                     try:
                         future.result()
+                    except WorkerUnhealthyError:
+                        # Restart must confirm owned container cleanup before
+                        # it can register again; never claim after a leak.
+                        raise
                     except Exception as error:
                         print(f"[judge-agent] job worker failed: {error}")
 
