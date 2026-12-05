@@ -1,5 +1,6 @@
 """Trusted supervisor. Uploaded code runs as UID 1000, never as supervisor UID 0."""
 import base64
+import errno
 import json
 import shutil
 import stat
@@ -18,33 +19,151 @@ class ArtifactBudgetError(ValueError):
     pass
 
 
+def execution_directory(root, config):
+    # Interactive exports belong to the solution, never the private actor.
+    return root / ("solution" if config.get("interactive") else "run")
+
+
+def artifact_directory(root_fd, parts):
+    directory = os.dup(root_fd)
+    try:
+        for part in parts:
+            if part in {'', '.', '..'} or '/' in part:
+                raise ArtifactBudgetError('Unsafe artifact directory')
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return directory
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def artifact_root(run_dir):
+    path = Path(run_dir)
+    directory = os.open('/' if path.is_absolute() else '.',
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        return artifact_directory(directory, path.parts[1:] if path.is_absolute() else path.parts)
+    finally:
+        os.close(directory)
+
+
+def artifact_parts(relative):
+    if (not isinstance(relative, str) or not relative or len(relative) > 1024
+            or relative.startswith('/') or '\\' in relative
+            or any(ord(char) < 32 for char in relative)):
+        raise ArtifactBudgetError('Unsafe artifact path')
+    parts = relative.split('/')
+    if (any(part in {'', '.', '..'} for part in parts)
+            or (relative != '.input' and any(part.startswith('.') for part in parts))):
+        raise ArtifactBudgetError('Unsafe artifact path')
+    return parts
+
+
+def artifact_bytes(root_fd, relative, limit, remaining, optional=False):
+    parts = artifact_parts(relative)
+    directory = None
+    descriptor = None
+    try:
+        directory = artifact_directory(root_fd, parts[:-1])
+        descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             dir_fd=directory)
+        info = os.fstat(descriptor)
+        bound = min(limit, remaining)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > bound:
+            raise ArtifactBudgetError('Execution artifact size or type limit exceeded')
+        content = bytearray()
+        while len(content) <= bound:
+            chunk = os.read(descriptor, min(65536, bound + 1 - len(content)))
+            if not chunk:
+                break
+            content.extend(chunk)
+        # The extra byte and final stat also catch growth after the initial
+        # stat. Account the bytes actually captured, never the stale size.
+        if len(content) > bound or os.fstat(descriptor).st_size > bound:
+            raise ArtifactBudgetError('Execution artifact grew beyond its size limit')
+        return bytes(content)
+    except OSError as error:
+        if optional and error.errno == errno.ENOENT:
+            return None
+        if error.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES,
+                          errno.EPERM, errno.ENXIO}:
+            raise ArtifactBudgetError('Unsafe or unavailable execution artifact') from error
+        raise
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if directory is not None:
+            os.close(directory)
+
+
+def artifact_candidates(root_fd, language):
+    pending = [()]
+    while pending:
+        parts = pending.pop()
+        directory = artifact_directory(root_fd, parts)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    relative = '/'.join((*parts, entry.name))
+                    if entry.is_dir(follow_symlinks=False):
+                        # Every queued path must fit the existing wire path
+                        # contract; never accumulate unexportable deep tuples.
+                        pending.append(tuple(artifact_parts(relative)))
+                    elif compiler_artifact_allowed(language, relative):
+                        yield relative
+        finally:
+            os.close(directory)
+
+
+def set_execution_ownership(directory, uid):
+    for file in directory.rglob('*'):
+        # TypeScript's trusted node_modules link points into the immutable
+        # toolchain. Own the link, never chown its read-only target.
+        os.chown(file, uid, uid, follow_symlinks=False)
+    directory.chmod(0o700)
+    os.chown(directory, uid, uid, follow_symlinks=False)
+
+
 def collect_artifacts(run_dir, language, export_files):
     artifacts, sizes = {}, {}
     total = 0
     budget = compiler_artifact_budget(language) if language else 32 * 1024**2
 
-    def include(relative, file, limit):
+    def include(relative, limit, optional=False):
         nonlocal total
-        info = file.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise ArtifactBudgetError('Unsupported compiler artifact')
-        updated = total - sizes.get(relative, 0) + info.st_size
-        if (info.st_size > limit or updated > budget
-                or (relative not in artifacts and len(artifacts) >= 2000)):
+        if relative not in artifacts and len(artifacts) >= 2000:
+            if optional and artifact_bytes(root_fd, relative, 0, 0, optional=True) is None:
+                return
             raise ArtifactBudgetError('Execution artifact size or count limit exceeded')
-        artifacts[relative] = encoded(file, limit)
-        sizes[relative], total = info.st_size, updated
+        previous = sizes.get(relative, 0)
+        content = artifact_bytes(root_fd, relative, limit, budget - total + previous, optional)
+        if content is None:
+            return
+        artifacts[relative] = base64.b64encode(content).decode('ascii')
+        sizes[relative], total = len(content), total - previous + len(content)
 
-    if language:
-        # Do not first collect an unbounded list of generated class files.
-        for file in run_dir.rglob('*'):
-            relative = str(file.relative_to(run_dir))
-            if compiler_artifact_allowed(language, relative) and file.is_file():
-                include(relative, file, 32 * 1024**2)
-    for relative in export_files:
-        file = run_dir / relative
-        if file.is_file() and not file.is_symlink():
-            include(relative, file, 16 * 1024**2)
+    root_fd = None
+    try:
+        root_fd = artifact_root(run_dir)
+        if language:
+            candidates = artifact_candidates(root_fd, language)
+            try:
+                for relative in candidates:
+                    include(relative, 32 * 1024**2)
+            finally:
+                candidates.close()
+        for relative in export_files:
+            include(relative, 16 * 1024**2, optional=True)
+    except OSError as error:
+        if error.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM}:
+            raise ArtifactBudgetError('Unsafe artifact root or directory') from error
+        raise
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
     return artifacts
 
 
@@ -64,6 +183,7 @@ assert_supervisor_profile(payload, os.environ.get("ZOJ_EDITOR_RUNTIME_ROLE", "ru
 config = validate_config(payload["config"])
 root = Path("/work")
 root.chmod(0o755)
+run_dir = execution_directory(root, config)
 for relative, entry in payload["files"].items():
     path = Path(relative)
     if path.is_absolute() or ".." in path.parts:
@@ -76,7 +196,6 @@ config_path = root / ".editor-job.json"
 config_path.write_text(json.dumps(config))
 config_path.chmod(0o600)
 if not config.get("interactive"):
-    run_dir = root / "run"
     run_dir.mkdir(exist_ok=True)
     for file in list(root.iterdir()):
         if not file.name.startswith(".") and file.name != "run":
@@ -198,10 +317,7 @@ if config.get("compile_language") == "typescript":
 if config.get("interactive"):
     solution_dir, interactor_dir = root / "solution", root / "interactor"
     for directory, uid in [(solution_dir, 1000), (interactor_dir, 1001)]:
-        for file in directory.rglob("*"):
-            os.chown(file, uid, uid)
-        directory.chmod(0o700)
-        os.chown(directory, uid, uid)
+        set_execution_ownership(directory, uid)
     interactor_log_path = root / ".interactor-log"
     error_path = root / ".stderr"
     interactor_log = interactor_log_path.open("wb")

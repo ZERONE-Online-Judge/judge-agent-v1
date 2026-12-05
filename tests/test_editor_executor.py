@@ -29,7 +29,10 @@ def wire(files, command, **extra):
 def native(tmp_path,monkeypatch):
     if os.environ.get('RUN_EDITOR_EXECUTOR_TESTS')!='1':
         pytest.skip('Actual Editor Docker runtime images required')
-    monkeypatch.setattr(editor_executor,'settings',SimpleNamespace(work_root=tmp_path/'work',internal_api_base_url='http://localhost/api',object_read_timeout_seconds=10,
+    requested_node = os.getenv('JUDGE_NODE_NAME', '')
+    node_name = requested_node if requested_node.startswith('catalog-smoke-editor-ci-') else 'catalog-smoke-editor-ci-'+uuid4().hex
+    monkeypatch.setattr(editor_executor,'settings',SimpleNamespace(node_name=node_name,work_root=tmp_path/'work',internal_api_base_url='http://localhost/api',object_read_timeout_seconds=10,
+                         memory_budget_mb=None,
                          editor_runtime_image=os.getenv('JUDGE_EDITOR_RUNTIME_IMAGE','zoj-editor-runtime:catalog-'+CATALOG_DIGEST[:24]),
                          editor_renderer_image=os.getenv('JUDGE_EDITOR_RENDERER_IMAGE','zoj-editor-renderer:catalog-'+CATALOG_DIGEST[:24])))
     executor=EditorExecutor()
@@ -129,7 +132,10 @@ def test_native_pdf_export_is_bounded_and_offline(native):
 def test_cancelled_native_task_leaves_no_work_files(native):
     with pytest.raises(RuntimeError,match='취소'):
         native(wire({'loop.py':b'while True:pass'},[TOOLS['python311'],'loop.py']),lambda:True)
-    assert not list(editor_executor.settings.work_root.iterdir())
+    root = editor_executor.settings.work_root
+    assert not root.exists(), "A pre-cancelled task must not materialize its work root"
+    assert not list(root.glob("editor-task-*"))
+    assert not list((root/".workspace-registry").glob("*.json"))
 
 
 def test_editor_inputs_use_the_configured_private_object_proxy(monkeypatch):
@@ -209,3 +215,47 @@ def test_only_csharp_compile_raises_the_container_descriptor_cap(monkeypatch,tmp
         instance._execute({**bundle_profile(),"runtime":"runtime","input_url":"unused","input_sha256":hashlib.sha256(archive).hexdigest()},lambda:False)
     assert expected in calls[0]
     assert "--network=none" in calls[0] and "--read-only" in calls[0] and "--pids-limit=128" in calls[0]
+
+
+def test_precancelled_task_reads_no_payload_and_creates_no_owned_workspace(tmp_path, monkeypatch):
+    from io import BytesIO
+    root = tmp_path/"not-created"
+    monkeypatch.setattr(editor_executor,"settings",SimpleNamespace(
+        work_root=root,internal_api_base_url="http://localhost/api",
+        object_read_timeout_seconds=10,memory_budget_mb=None))
+    monkeypatch.setattr(editor_executor,"resolve_object_url",lambda *args:"synthetic-object")
+    class UnreadPayload(BytesIO):
+        def read(self,*args):
+            pytest.fail("A pre-cancelled task consumed payload bytes")
+    monkeypatch.setattr(editor_executor,"urlopen",lambda *args,**kwargs:UnreadPayload(b"unused"))
+    instance=EditorExecutor.__new__(EditorExecutor)
+    instance.images={"runtime":"sha256:"+"a"*64}
+    instance.capabilities=["editor-execute-v1"]
+    with pytest.raises(RuntimeError,match="취소"):
+        instance.execute({**bundle_profile(),"runtime":"runtime",
+                          "input_url":"unused","input_sha256":"a"*64},lambda:True)
+    assert not root.exists()
+    assert not list(root.glob("editor-task-*"))
+    assert not list((root/".workspace-registry").glob("*.json"))
+
+
+@pytest.mark.parametrize("requested_node",["catalog-smoke-editor-ci-fixture","judge-demo"])
+def test_native_fixture_preserves_optional_memory_budget(tmp_path, monkeypatch, requested_node):
+    import sys
+    from app.settings import Settings
+    captured = {}
+    class ConfiguredRuntime:
+        capabilities = ["editor-execute-v1"]
+        def __init__(self):
+            # Exercise the gated fixture setup without launching Docker. Real
+            # CI cases must reach execution rather than fail on settings drift.
+            captured["budget"] = editor_executor.settings.memory_budget_mb
+            captured["node"] = editor_executor.settings.node_name
+    monkeypatch.setenv("JUDGE_NODE_NAME",requested_node)
+    monkeypatch.setenv("RUN_EDITOR_EXECUTOR_TESTS","1")
+    monkeypatch.setattr(sys.modules[__name__],"EditorExecutor",ConfiguredRuntime)
+    native.__wrapped__(tmp_path,monkeypatch)
+    assert "memory_budget_mb" in Settings.__dataclass_fields__
+    assert captured["budget"] is None
+    assert captured["node"].startswith("catalog-smoke-editor-ci-")
+    assert (captured["node"] == requested_node) == requested_node.startswith("catalog-smoke-editor-ci-")

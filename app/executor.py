@@ -28,13 +28,39 @@ from collections.abc import Callable
 from app.settings import DEFAULT_OUTPUT_LIMIT_BYTES, settings
 from app.cpu_pool import production_pool
 from app.checker_cache import CheckerCache
-from app.memory_pool import MemoryPool, physical_budget_mib, check_healthy
+from app.memory_pool import MemoryPool, physical_budget_mib, check_healthy, quarantine, WorkerUnhealthyError
 from app.workspace_registry import WorkspaceRegistry
 from contextlib import nullcontext
 from app.runtime_policy import (JAVA, JAVAC, PYTHON, jvm_heap_mb, with_runtime_limits,
     compilation_plan, prepare_compiler_files, execution_environment, compiler_artifact_allowed, python_bytecode_ready, compiler_workspace)
 from app.judge_catalog import CATALOG_ID, CATALOG_DIGEST, TIME, MEMORY, assert_assignment_profile, profile_for_language, runtime_profile_id
 from app.object_urls import resolve_object_url
+
+
+class UnreapedNativeSandbox(WorkerUnhealthyError):
+    pass
+
+
+def cleanup_isolate_box(box_id: int, *, timeout_seconds: float = 5) -> None:
+    """Confirm cleanup of the exact box used by this trusted invocation.
+
+    Startup callers enumerate only the configured owned range. There is no
+    guessed-path absence fallback: an unknown Isolate state stops admission.
+    """
+    reason = None
+    try:
+        result = subprocess.run(
+            ["/usr/bin/isolate", "--cg", f"--box-id={box_id}", "--cleanup"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=timeout_seconds, check=False,
+        )
+        if result.returncode == 0:
+            return
+        reason = f"isolate_cleanup_unconfirmed: box={box_id} exit={result.returncode}"
+    except Exception as error:
+        reason = f"isolate_cleanup_unconfirmed: box={box_id} {type(error).__name__}"
+    quarantine(reason)  # Must happen before CPU/memory context managers exit.
+    raise UnreapedNativeSandbox(reason)
 
 
 _isolate_box_counter = itertools.count()
@@ -166,6 +192,7 @@ class JudgeExecutor:
             if job_dir.exists():
                 shutil.rmtree(job_dir)
             job_dir.mkdir(parents=True)
+            cleanup_workspace = True
 
             try:
                 testcase_total = len(job.get("testcases") or []) or None
@@ -190,11 +217,18 @@ class JudgeExecutor:
                     flush=True,
                 )
                 return result
+            except WorkerUnhealthyError:
+                # An unknown sandbox may still reference this directory. Keep
+                # its registry marker for confirmed cleanup on restart.
+                cleanup_workspace = False
+                raise
             finally:
                 cleanup_started_at = time.monotonic()
-                self._remove_tree(job_dir)
+                if cleanup_workspace:
+                    self._remove_tree(job_dir)
                 print(
-                    f"[judge-agent] job={job_id} stage=cleanup:done elapsed={time.monotonic() - cleanup_started_at:.3f}s",
+                    f"[judge-agent] job={job_id} stage=cleanup:{'done' if cleanup_workspace else 'deferred'} "
+                    f"elapsed={time.monotonic() - cleanup_started_at:.3f}s",
                     flush=True,
                 )
 
@@ -619,6 +653,7 @@ class JudgeExecutor:
         sandbox_container_id: str | None,
     ) -> TestcaseRunResult:
         order = int(testcase["display_order"])
+        cleanup_workspace = True
         try:
             participant_mb = self._testcase_memory_limit_mb(job, testcase)
             # The checker executes after the submission, never concurrently.
@@ -634,13 +669,17 @@ class JudgeExecutor:
                     command, job_dir, job, testcase, checker, source_hash,
                     sandbox_container_id,
                 )
+        except WorkerUnhealthyError:
+            cleanup_workspace = False
+            raise
         finally:
-            # Result/evidence bytes have been retained before this point. A
-            # serial timeout confirmation recreates these private directories.
-            self._remove_tree(job_dir / "cases" / f"{order:03d}")
-            if checker:
-                self._remove_tree(checker.cwd / "checker-cases" / f"{order:03d}")
-            self._remove_tree(job_dir / ".case-inputs" / f"{order:03d}")
+            # A confirmed sandbox has released its file references. Unknown
+            # native cleanup retains the workspace under its registry marker.
+            if cleanup_workspace:
+                self._remove_tree(job_dir / "cases" / f"{order:03d}")
+                if checker:
+                    self._remove_tree(checker.cwd / "checker-cases" / f"{order:03d}")
+                self._remove_tree(job_dir / ".case-inputs" / f"{order:03d}")
             testcase.pop("_native_input_path", None)
             testcase.pop("_native_output_path", None)
 
@@ -754,7 +793,7 @@ class JudgeExecutor:
                 f"returncode={completed.returncode} elapsed={time.monotonic() - started_at:.3f}s",
                 flush=True,
             )
-        except CancelledError:
+        except (CancelledError, WorkerUnhealthyError):
             raise
         except Exception as error:
             message = f"testcase {order} system error: {type(error).__name__}: {error}"
@@ -1455,19 +1494,12 @@ class JudgeExecutor:
             return completed
         finally:
             try:
-                subprocess.run(
-                    ["/usr/bin/isolate", "--cg", f"--box-id={box_id}", "--cleanup"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                )
-            except Exception:
-                pass
-            stdin_file.close()
-            stdout_file.close()
-            stderr_file.close()
-            meta_dir.cleanup()
+                cleanup_isolate_box(box_id)
+            finally:
+                stdin_file.close()
+                stdout_file.close()
+                stderr_file.close()
+                meta_dir.cleanup()
 
     def _next_isolate_box_id(self) -> int:
         count = max(1, settings.isolate_box_id_count)

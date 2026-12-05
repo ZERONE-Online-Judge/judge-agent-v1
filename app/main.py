@@ -7,13 +7,13 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from threading import Event, Thread
 
 from app.backend_client import BackendClient, BackendError
-from app.executor import FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, JudgeExecutor
+from app.executor import FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, JudgeExecutor, cleanup_isolate_box
 from app.editor_executor import EditorExecutor, cleanup_editor_containers
 from app.editor_protocol import PROTOCOL
 from app.log_forwarder import LogForwarder
 from app.settings import settings
 from app.workspace_registry import WorkspaceRegistry
-from app.memory_pool import WorkerUnhealthyError
+from app.memory_pool import WorkerUnhealthyError, check_healthy
 
 import subprocess
 
@@ -24,21 +24,8 @@ def cleanup_isolate_boxes() -> None:
     print(f"[judge-agent] cleaning isolate boxes {start}~{end - 1}")
 
     for box_id in range(start, end):
-        try:
-            subprocess.run(
-                [
-                    "isolate",
-                    "--cg",
-                    f"--box-id={box_id}",
-                    "--cleanup",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-                check=False,
-            )
-        except Exception:
-            pass
+        cleanup_isolate_box(box_id, timeout_seconds=2)
+
 
 def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_executor=None) -> None:
     stop_keepalive = Event()
@@ -148,7 +135,7 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
                 time.sleep(1)
         print(f"[judge-agent] reported {job['judge_job_id']} status={result.status}")
     except WorkerUnhealthyError as error:
-        # No participant verdict is inferred from Docker/resource health.
+        # No participant verdict is inferred from uncertain sandbox health.
         # Stop lease renewal; Core retains ownership of expiry/retry policy.
         print(f"[judge-agent] quarantined job={job['judge_job_id']}: {error}", flush=True)
         raise
@@ -204,6 +191,7 @@ def _run_main() -> None:
     editor_executor = EditorExecutor()
     execution_revision = hashlib.sha256(((editor_executor.revision or "") + runtime_fingerprint()).encode()).hexdigest()
     while True:
+        check_healthy()
         try:
             node_id = client.register_node([*editor_executor.capabilities, FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, "judge-icpc-languages-v1", "judge-zoj-runtime-v1"],
                                            execution_revision,
@@ -223,6 +211,7 @@ def _run_main() -> None:
             running = set()
             last_heartbeat = 0.0
             while True:
+                check_healthy()
                 now = time.monotonic()
                 if now - last_heartbeat >= max(settings.heartbeat_interval_seconds, 0.5):
                     try:
@@ -238,7 +227,7 @@ def _run_main() -> None:
                     try:
                         future.result()
                     except WorkerUnhealthyError:
-                        # Restart must confirm owned container cleanup before
+                        # Restart must confirm owned sandbox cleanup before
                         # it can register again; never claim after a leak.
                         raise
                     except Exception as error:
@@ -246,12 +235,16 @@ def _run_main() -> None:
 
                 free_slots = settings.total_slots - len(running)
                 if free_slots > 0:
+                    check_healthy()
                     try:
                         claimed = client.claim(node_id, free_slots)
                     except RuntimeError as error:
                         print(f"[judge-agent] claim failed: {error}")
                         time.sleep(settings.poll_interval_seconds)
                         continue
+                    # A claim already in flight may return after another job
+                    # quarantines the node. Do not execute its returned leases.
+                    check_healthy()
                     for job in claimed:
                         print(f"[judge-agent] claimed {job['judge_job_id']} submission={job['submission']['submission_id']}")
                         running.add(pool.submit(judge_one, client, executor, job, editor_executor))
