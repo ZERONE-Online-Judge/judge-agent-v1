@@ -41,8 +41,12 @@ jobs:
         run: |
           python_bin="$(command -v python)"
           test -x "$python_bin"
+          # Do not reuse the non-root unit suite's default registry.
+          sdk_work_root="$(sudo -- /usr/bin/mktemp -d "$RUNNER_TEMP/zoj-agent-sdk.XXXXXX")"
+          test "$(sudo -- /usr/bin/stat -c '%u:%a' "$sdk_work_root")" = "0:700"
           # The trusted supervisor needs root in its own private mount namespace.
           sudo -- /usr/bin/unshare --mount --propagation private \
             /usr/bin/env RUN_EDITOR_EXECUTOR_TESTS=1 \
+            JUDGE_WORK_ROOT="$sdk_work_root" \
             LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}" \
             "$python_bin" -m pytest -q tests/test_editor_executor.py
