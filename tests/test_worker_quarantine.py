@@ -16,7 +16,7 @@ def isolated_health(monkeypatch):
     monkeypatch.setattr(memory_pool,'_unhealthy_reason','')
 
 
-def test_failed_docker_removal_still_reaps_cli_and_local_workspace(tmp_path,monkeypatch):
+def test_failed_taskfs_cleanup_reaps_cli_and_preserves_receipt(tmp_path,monkeypatch):
     monkeypatch.setattr(editor_executor,'settings',SimpleNamespace(work_root=tmp_path,node_name='owned-stage'))
     state={'wait':0,'kill':0}
     class Proc:
@@ -27,18 +27,25 @@ def test_failed_docker_removal_still_reaps_cli_and_local_workspace(tmp_path,monk
         stdout.write(json.dumps({'status':'ok','exit_code':0,'cpu_ms':1,'wall_ms':2,'memory_kb':3,
             'stderr':'','output_base64':'','artifacts':{}}).encode());stdout.flush();return Proc()
     monkeypatch.setattr(editor_executor.subprocess,'Popen',launch)
-    def docker(args,**kwargs):
-        if args[1]=='rm':raise subprocess.TimeoutExpired(args,15)
-        return SimpleNamespace(returncode=0,stdout='a'*12)
-    monkeypatch.setattr(editor_executor.subprocess,'run',docker)
+    from app.taskfs_docker import DockerTaskFSError
+    class UnconfirmedTaskFS:
+        def __init__(self,folder,name,labels,**kwargs):
+            self.labels=labels
+            self.receipt=folder/('.taskfs-'+'a'*32+'.json')
+            self.receipt.write_text('synthetic durable identity')
+        def open(self,check):check()
+        def runtime_mounts(self):return []
+        def close(self):raise DockerTaskFSError('synthetic actor/volume removal timeout')
+    monkeypatch.setattr(editor_executor,'DockerTaskFilesystem',UnconfirmedTaskFS)
     instance=EditorExecutor.__new__(EditorExecutor);instance.images={'runtime':'sha256:'+'a'*64}
     payload={'runtime':'runtime','catalog_id':'fixture','catalog_digest':'fixture','runtime_profile_id':'fixture',
         'files':{},'config':{'memory_mb':128,'output_bytes':1024,'wall_seconds':1,'compile_language':None,
         'export_files':[],'output_file':'stdout'}}
     with pytest.raises(UnreapedEditorSandbox):instance._run_payload(payload,lambda:False)
     assert state['wait']==1
-    assert {p.name for p in tmp_path.iterdir()}=={'.workspace-registry'}
-    assert {p.name for p in (tmp_path/'.workspace-registry').iterdir()}=={'registry.lock'}
+    [work]=list(tmp_path.glob('editor-task-*'))
+    assert (work/('.taskfs-'+'a'*32+'.json')).read_text()=='synthetic durable identity'
+    assert list((tmp_path/'.workspace-registry').glob('*.json')), 'Unconfirmed workspace marker was lost'
     with pytest.raises(WorkerUnhealthyError):
         with MemoryPool(tmp_path/'memory-leases',256).lease(64):pytest.fail('new memory work after unconfirmed orphan')
 

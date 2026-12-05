@@ -4,6 +4,7 @@ import subprocess
 import time
 import pytest
 
+
 from app.executor import ExecutionResult, ExecutionTiming, JudgeExecutor, TestcaseRunResult as _TestcaseRunResult
 
 
@@ -1035,7 +1036,8 @@ def test_zoj_runtime_memory_failures_are_mle(tmp_path,interpreter):
 
 # The host interpreter/compiler only exercises verdict semantics here.
 # Exact catalog toolchains are exercised by the isolated staging harness.
-pytestmark = pytest.mark.usefixtures("host_runtime_for_verdict_semantics")
+pytestmark = [pytest.mark.usefixtures("host_runtime_for_verdict_semantics"),
+              pytest.mark.usefixtures("simulated_taskfs")]
 
 
 

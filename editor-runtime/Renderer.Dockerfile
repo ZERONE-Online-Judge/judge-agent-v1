@@ -14,3 +14,5 @@ ENTRYPOINT ["python3", "/opt/editor/execute.py"]
 
 LABEL zoj.catalog_id="boj-2026-12-v1"
 LABEL zoj.catalog_digest="f9b6de58b8caffa279232ab5c5f485f193a40a188fbd73a7c9112a072991d7af"
+
+LABEL zoj.taskfs.supervisor="v1"

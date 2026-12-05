@@ -17,6 +17,8 @@ class Settings:
     testcase_parallelism: int = int(os.getenv("JUDGE_TESTCASE_PARALLELISM", "4"))
     work_root: Path = Path(os.getenv("JUDGE_WORK_ROOT", "/tmp/zerone-judge"))
     agent_version: str = "0.4.0"
+    taskfs_bytes: int = 4 * 1024**3
+    taskfs_inodes: int = 65536
     editor_runtime_image: str = os.getenv("JUDGE_EDITOR_RUNTIME_IMAGE", "zoj-editor-runtime:catalog-" + CATALOG_DIGEST[:24])
     editor_renderer_image: str = os.getenv("JUDGE_EDITOR_RENDERER_IMAGE", "zoj-editor-renderer:catalog-" + CATALOG_DIGEST[:24])
     poll_interval_seconds: float = float(os.getenv("JUDGE_POLL_INTERVAL_SECONDS", "1"))

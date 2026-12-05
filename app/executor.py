@@ -30,6 +30,8 @@ from app.cpu_pool import production_pool
 from app.checker_cache import CheckerCache
 from app.memory_pool import MemoryPool, physical_budget_mib, check_healthy, quarantine, WorkerUnhealthyError
 from app.workspace_registry import WorkspaceRegistry
+from app.taskfs import TaskFilesystem, TaskFSError, TaskFSCapacityError, TaskFSCleanupError
+from app.taskfs_native import stage_tree, export_compiler_artifacts, CompilerArtifactLimit, native_shm_bytes
 from contextlib import nullcontext
 from app.runtime_policy import (JAVA, JAVAC, PYTHON, jvm_heap_mb, with_runtime_limits,
     compilation_plan, prepare_compiler_files, execution_environment, compiler_artifact_allowed, python_bytecode_ready, compiler_workspace)
@@ -353,7 +355,7 @@ class JudgeExecutor:
         if plan.compile:
             with compiler_workspace(plan):
                 compiled = self._run_compiler(plan.compile, job_dir, environment=plan.environment,
-                                              timeout_seconds=plan.timeout_seconds)
+                                              timeout_seconds=plan.timeout_seconds, artifact_plan=plan)
             if getattr(compiled, "execution_error", None):
                 return ExecutionResult("system_error", compiled.execution_error)
             if compiled.returncode != 0 or not python_bytecode_ready(language, job_dir, plan.source.name):
@@ -367,7 +369,7 @@ class JudgeExecutor:
         message = "\n".join(value[-limit:] for value in streams)
         return re.sub(r"[\ud800-\udfff]", "\ufffd", message)
 
-    def _run_compiler(self, command: list[str], cwd: Path, *, environment=None, timeout_seconds=120) -> subprocess.CompletedProcess[str]:
+    def _run_compiler(self, command: list[str], cwd: Path, *, environment=None, timeout_seconds=120, artifact_plan=None) -> subprocess.CompletedProcess[str]:
         # Compiler input is untrusted too (e.g. absolute #include / .incbin).
         # Only this compilation directory is writable inside the sandbox.
         original_mode = stat.S_IMODE(cwd.stat().st_mode)
@@ -378,6 +380,7 @@ class JudgeExecutor:
                 diagnostic_runner = copy.copy(self)
                 diagnostic_runner.text_capture_limit_bytes = 16 * 1024
                 diagnostic_runner.text_capture_tail = True
+                diagnostic_runner._compiler_plan = artifact_plan
                 return diagnostic_runner._run_command(command, cwd, timeout_seconds=timeout_seconds, memory_limit_mb=2048, environment=environment)
         finally:
             cwd.chmod(original_mode)
@@ -793,7 +796,7 @@ class JudgeExecutor:
                 f"returncode={completed.returncode} elapsed={time.monotonic() - started_at:.3f}s",
                 flush=True,
             )
-        except (CancelledError, WorkerUnhealthyError):
+        except (CancelledError, WorkerUnhealthyError, TaskFSCapacityError):
             raise
         except Exception as error:
             message = f"testcase {order} system error: {type(error).__name__}: {error}"
@@ -918,7 +921,7 @@ class JudgeExecutor:
             compile_command = [*plan.compile, "-d", str(checker_dir)] if profile["artifact"] == "classes" else plan.compile
             with compiler_workspace(plan):
                 compiled = self._run_compiler(compile_command, checker_dir, environment=plan.environment,
-                                              timeout_seconds=plan.timeout_seconds)
+                                              timeout_seconds=plan.timeout_seconds, artifact_plan=plan)
             if compiled.returncode != 0 or getattr(compiled, "execution_error", None) or not python_bytecode_ready(language, checker_dir, plan.source.name):
                 return ExecutionResult("system_error", "checker compile failed: " + self._compiler_message(compiled))
         return PreparedChecker(plan.run, checker_dir, language=language)
@@ -974,7 +977,7 @@ class JudgeExecutor:
                 plan = compilation_plan(language, build_dir, source_name=filename, output_name="checker")
                 prepare_compiler_files(plan)
                 compiled = self._run_compiler(plan.compile, build_dir, environment=plan.environment,
-                                              timeout_seconds=plan.timeout_seconds)
+                                              timeout_seconds=plan.timeout_seconds, artifact_plan=plan)
                 if compiled.returncode != 0:
                     return ExecutionResult(
                         status="system_error",
@@ -1354,6 +1357,58 @@ class JudgeExecutor:
                     stream.close()
 
     def _run_isolate_box(
+        self, command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb,
+        box_id, environment=None,
+    ):
+        self._check_cancelled()
+        arena = None
+        preserve = False
+        plan = getattr(self, "_compiler_plan", None)
+        try:
+            arena = TaskFilesystem.create(self.work_root / ".taskfs",
+                extra_reserved_bytes=4*1024**3 if plan is not None else 1024**3)
+            arena.mount_shm(native_shm_bytes())
+            mount_root.mkdir(parents=True, exist_ok=True)
+            immutable = (Path("/opt/zoj/toolchains"), Path("/usr/local/lib/zoj-jdk"),
+                         Path("/usr/local/lib/zoj-python311"))
+            stage_tree(mount_root, arena.work, command=command, immutable_roots=immutable)
+            # A configured /tmp work root needs its inside mountpoint to exist
+            # within the replacement /tmp; Isolate never creates descendants
+            # in an already-bound directory.
+            for inside, outside in [(Path('/tmp'), arena.tmp), (Path('/box'), arena.box)]:
+                if inside in mount_root.parents:
+                    (outside / mount_root.relative_to(inside)).mkdir(parents=True, exist_ok=True)
+            # Original inside paths retain __FILE__, compiler argv and env
+            # semantics. Only the outside bind source changes to finite disk.
+            completed = self._run_isolate_box_in_arena(
+                command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb,
+                box_id, environment=environment, arena=arena)
+            if plan is not None and completed.returncode == 0 and not getattr(completed, "execution_error", None):
+                try:
+                    export_compiler_artifacts(arena.work, mount_root, plan,
+                                              per_file_bytes=self.output_limit_bytes)
+                except CompilerArtifactLimit as error:
+                    completed.returncode = 1
+                    completed.stderr = str(error)
+            return completed
+        except TaskFSCapacityError:
+            raise  # Admission retry; never a participant CE/RE/SE verdict.
+        except WorkerUnhealthyError:
+            preserve = True
+            raise
+        except TaskFSError as error:
+            preserve = True
+            quarantine("native_taskfs_infrastructure: " + type(error).__name__)
+            raise WorkerUnhealthyError("Native taskFS identity or setup is unconfirmed") from error
+        finally:
+            if arena is not None and not preserve:
+                try:
+                    arena.close()
+                except TaskFSCleanupError as error:
+                    quarantine("native_taskfs_cleanup_unconfirmed")
+                    raise WorkerUnhealthyError("Native taskFS cleanup is unconfirmed") from error
+
+    def _run_isolate_box_in_arena(
         self,
         command: list[str],
         cwd: Path,
@@ -1363,6 +1418,7 @@ class JudgeExecutor:
         memory_limit_mb: int,
         box_id: int,
         environment: dict[str, str] | None = None,
+        arena=None,
     ) -> subprocess.CompletedProcess[str]:
         cwd.mkdir(parents=True, exist_ok=True)
         mount_root.mkdir(parents=True, exist_ok=True)
@@ -1370,8 +1426,8 @@ class JudgeExecutor:
         meta_dir = tempfile.TemporaryDirectory(prefix="zoj-isolate-meta-")
         meta_path = Path(meta_dir.name) / "meta.txt"
         stdin_file = tempfile.TemporaryFile()
-        stdout_file = tempfile.TemporaryFile()
-        stderr_file = tempfile.TemporaryFile()
+        stdout_file = tempfile.TemporaryFile(dir=arena.streams)
+        stderr_file = tempfile.TemporaryFile(dir=arena.streams)
         stdin_file.write(stdin.encode("utf-8", errors="surrogateescape"))
         stdin_file.seek(0)
         started_at = time.monotonic()
@@ -1414,7 +1470,10 @@ class JudgeExecutor:
                 f"--fsize={self.output_limit_bytes // 1024 + 1}",
                 f"--processes={settings.sandbox_pids_limit}",
                 *self._isolate_system_dir_args(command),
-                f"--dir={mount_root}={mount_root}:rw",
+                f"--dir={mount_root}={arena.work}:rw",
+                f"--dir=/box={arena.box}:rw",
+                f"--dir=/tmp={arena.tmp}:rw",
+                f"--dir=/dev/shm={arena.shm}:rw",
                 f"--chdir={cwd}",
                 "--env=PATH=/usr/local/bin:/usr/bin:/bin",
                 "--env=LANG=C.UTF-8",

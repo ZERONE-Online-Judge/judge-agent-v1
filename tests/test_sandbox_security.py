@@ -23,7 +23,7 @@ def test_compiler_failure_never_falls_back_to_host(tmp_path, monkeypatch):
     assert tmp_path.stat().st_mode == before
 
 
-def test_metadata_is_outside_the_writable_sandbox(tmp_path, monkeypatch):
+def test_metadata_is_outside_the_writable_sandbox(tmp_path, monkeypatch, simulated_taskfs):
     executor = JudgeExecutor(tmp_path, sandbox_mode="isolate")
     metadata = []
     run_timeouts = []

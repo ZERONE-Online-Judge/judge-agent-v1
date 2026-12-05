@@ -227,21 +227,49 @@ def retain_artifacts(result, run_dir, config):
     return result
 
 
+def taskfs_paths(environ):
+    """Verify daemon mounts before any uploaded process is materialized/run."""
+    try:
+        device = int(environ["ZOJ_TASKFS_RDEV"])
+        size = int(environ["ZOJ_TASKFS_BYTES"])
+        inodes = int(environ["ZOJ_TASKFS_INODES"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError("Finite task filesystem identity is missing") from error
+    if os.major(device) != 7 or size != 4 * 1024**3 or inodes != 65536:
+        raise RuntimeError("Finite task filesystem policy changed")
+    root, streams, control = Path("/work"), Path("/streams"), Path("/control")
+    for directory in (root, streams):
+        info = directory.lstat()
+        dimensions = os.statvfs(directory)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_dev != device
+                or dimensions.f_blocks * dimensions.f_frsize > size
+                or not 0 < dimensions.f_files <= inodes):
+            raise RuntimeError("Finite task filesystem mount identity changed")
+    # Only trusted supervisor writes configuration/evidence/stdin here. The
+    # anonymous control volume is separate from untrusted ENOSPC/inode pressure.
+    info = control.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_dev == device:
+        raise RuntimeError("Unsafe supervisor control directory")
+    control.chmod(0o700)
+    streams.chmod(0o700)
+    return root, streams, control
+
+
 payload = json.load(sys.stdin)
 assert_supervisor_profile(payload, os.environ.get("ZOJ_EDITOR_RUNTIME_ROLE", "runtime"))
 config = validate_config(payload["config"])
-root = Path("/work")
+root, streams, control = taskfs_paths(os.environ)
 root.chmod(0o755)
 run_dir = execution_directory(root, config)
 for relative, entry in payload["files"].items():
     path = Path(relative)
     if path.is_absolute() or ".." in path.parts:
         raise RuntimeError("Unsafe input path")
-    target = root / path
+    target = (control / ".input") if relative == ".input" else root / path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(base64.b64decode(entry["base64"], validate=True))
-    target.chmod(0o755 if entry["executable"] else 0o644)
-config_path = root / ".editor-job.json"
+    target.chmod(0o444 if relative == ".input" else 0o755 if entry["executable"] else 0o644)
+config_path = control / ".editor-job.json"
 config_path.write_text(json.dumps(config))
 config_path.chmod(0o600)
 if not config.get("interactive"):
@@ -367,12 +395,12 @@ if config.get("interactive"):
     solution_dir, interactor_dir = root / "solution", root / "interactor"
     for directory, uid in [(solution_dir, 1000), (interactor_dir, 1001)]:
         set_execution_ownership(directory, uid)
-    interactor_log_path = root / ".interactor-log"
-    error_path = root / ".stderr"
+    interactor_log_path = streams / ".interactor-log"
+    error_path = streams / ".stderr"
     interactor_log = interactor_log_path.open("wb")
     candidate_log = error_path.open("wb")
     read_a, write_a, read_b, write_b = prepare_interactive_streams(interactor_log, candidate_log)
-    actor_evidence, evidence = root / ".actor-metrics", root / ".solution-metrics"
+    actor_evidence, evidence = control / ".actor-metrics", control / ".solution-metrics"
     actor = subprocess.Popen(command(1001, max(10000, cpu_ms * 5), output_bytes, actor_evidence, config["interactor_command"]), stdin=read_a, stdout=write_b, stderr=interactor_log,
         cwd=interactor_dir, env=env, start_new_session=True)
     proc = subprocess.Popen(command(1000, cpu_ms, output_bytes, evidence, config["command"], open_files), stdin=read_b, stdout=write_a, stderr=candidate_log,
@@ -390,12 +418,12 @@ if config.get("interactive"):
     output_paths = (output_path, error_path, interactor_log_path)
     result["interactor_log"] = read_log(interactor_log_path)
 else:
-    input_path = root / ".input"
-    stdout_path, error_path = root / ".output", root / ".stderr"
+    input_path = control / ".input"
+    stdout_path, error_path = streams / ".output", streams / ".stderr"
     with input_path.open("rb") as input_stream, stdout_path.open("wb") as output_stream, error_path.open("wb") as error_stream:
         prepare_standard_stream(output_stream.fileno(), 1000)
         prepare_standard_stream(error_stream.fileno(), 1000)
-        evidence = root / ".solution-metrics"
+        evidence = control / ".solution-metrics"
         proc = subprocess.Popen(command(1000, cpu_ms, output_bytes, evidence, config["command"], open_files), stdin=input_stream, stdout=output_stream, stderr=error_stream,
             env=env, cwd=run_dir, start_new_session=True)
         result = supervise(proc, cpu_ms, memory_mb, wall_seconds, evidence)

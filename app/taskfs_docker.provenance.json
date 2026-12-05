@@ -1,0 +1,6 @@
+{
+  "canonical_source": "judge-agent-v1/app/taskfs_docker.py",
+  "sha256": "a8e919bc0642d3ebdaf23ed9cdb306c20a5f9618d8f9c5e22c4327d301a24b8f",
+  "shared_semantics": "Per-invocation finite disk4GiB/inodes65536; separate existing RAM tmp128MiB/shm64MiB; strict owned Docker/loop cleanup",
+  "engine_revision": "ff733869dd70c1b2d67a85a71addf329ad532f79"
+}

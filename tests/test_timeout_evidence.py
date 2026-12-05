@@ -436,4 +436,5 @@ def test_missing_compiler_measurement_is_not_a_participant_compile_error(tmp_pat
 
 # The host interpreter/compiler only exercises verdict semantics here.
 # Exact catalog toolchains are exercised by the isolated staging harness.
-pytestmark = pytest.mark.usefixtures("host_runtime_for_verdict_semantics")
+pytestmark = [pytest.mark.usefixtures("host_runtime_for_verdict_semantics"),
+              pytest.mark.usefixtures("simulated_taskfs")]

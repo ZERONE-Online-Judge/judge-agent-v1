@@ -8,6 +8,8 @@ import subprocess
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("simulated_taskfs")
+
 from app import executor as executor_module, main, memory_pool
 from app.executor import JudgeExecutor
 from app.memory_pool import MemoryPool, WorkerUnhealthyError

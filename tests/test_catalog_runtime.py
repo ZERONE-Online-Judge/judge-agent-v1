@@ -140,7 +140,7 @@ def test_typescript_offline_types_link_lives_only_during_compilation(tmp_path, m
     assert not (work/'node_modules').exists()
 
 
-def test_opaque_executor_forwards_verified_full_catalog_to_supervisor(tmp_path, monkeypatch):
+def test_opaque_executor_forwards_verified_full_catalog_to_supervisor(tmp_path, monkeypatch, simulated_editor_taskfs):
     import json
     import hashlib
     from types import SimpleNamespace
@@ -152,7 +152,7 @@ def test_opaque_executor_forwards_verified_full_catalog_to_supervisor(tmp_path, 
         editor_runtime_image='staged-runtime', editor_renderer_image='staged-renderer', memory_budget_mb=None))
     def docker(args, **kwargs):
         query=args[-1]
-        value=CATALOG_ID if 'zoj.catalog_id' in query else CATALOG_DIGEST if 'zoj.catalog_digest' in query else 'v2' if 'index' in query else 'sha256:'+'a'*64
+        value='v1' if 'zoj.taskfs.supervisor' in query else CATALOG_ID if 'zoj.catalog_id' in query else CATALOG_DIGEST if 'zoj.catalog_digest' in query else 'v2' if 'index' in query else 'sha256:'+'a'*64
         return SimpleNamespace(returncode=0,stdout=value)
     monkeypatch.setattr(editor_executor.subprocess, 'run', docker)
     monkeypatch.setattr(editor_executor, 'production_pool', lambda _: None)

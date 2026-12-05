@@ -72,7 +72,7 @@ def test_native_python_limits_and_host_isolation(native):
 from pathlib import Path
 assert not Path('/var/run/docker.sock').exists()
 assert 'JUDGE_NODE_SECRET' not in os.environ
-try: Path('../.editor-job.json').read_text(); raise AssertionError('read supervisor config')
+try: Path('/control/.editor-job.json').read_text(); raise AssertionError('read supervisor config')
 except PermissionError: pass
 try: socket.create_connection(('1.1.1.1',443),timeout=.1); raise AssertionError('network access')
 except OSError: pass
@@ -114,10 +114,12 @@ while remaining:
 
 
 def test_native_interactive_execution_keeps_actor_separate(native):
-    value=wire({'solution/sum.py':b'x=int(input());print(x*2,flush=True)\n',
-                'interactor/actor.py':b'import sys\nx=int(open(sys.argv[1]).read());print(x,flush=True);assert int(input())==2*x\n',
+    value=wire({'solution/sum.py':b"x=int(input())\nfrom pathlib import Path\nfor name in ['/control/.editor-job.json','/control/.solution-metrics','/control/.actor-metrics','/streams/.interactor-log']:\n    try:\n        Path(name).read_bytes()\n        raise AssertionError('read private supervisor/actor data')\n    except PermissionError:\n        pass\n    try:\n        Path(name).write_bytes(b'FAKE')\n        raise AssertionError('wrote private supervisor/actor data')\n    except PermissionError:\n        pass\nprint(x*2,flush=True)\n",
+                'interactor/actor.py':b"import sys\n# The candidate receives its input only after this real private log exists.\nsys.stderr.write('PRIVATE_ACTOR_MARKER\\n');sys.stderr.flush()\nx=int(open(sys.argv[1]).read());print(x,flush=True)\nans=int(input());assert ans==2*x\n",
                 'interactor/input':b'21\n','interactor/answer':b'42\n'},[TOOLS['python311'],'sum.py'],interactive=True,interactor_command=[TOOLS['python311'],'actor.py','input','transcript','answer'])
     result=native(value);assert result['status']=='ok' and result['exit_code']==0 and result['interactor_exit_code']==0
+    assert result['interactor_log']=='PRIVATE_ACTOR_MARKER\n'
+    assert result['cpu_ms']>0
 
 
 def test_native_pdf_export_is_bounded_and_offline(native):
@@ -141,7 +143,7 @@ def test_cancelled_native_task_leaves_no_work_files(native):
 def test_editor_inputs_use_the_configured_private_object_proxy(monkeypatch):
     def inspect_image(args, **kw):
         query=args[-1]
-        value=CATALOG_ID if 'zoj.catalog_id' in query else CATALOG_DIGEST if 'zoj.catalog_digest' in query else 'v2' if 'index' in query else 'sha256:'+'a'*64
+        value='v1' if 'zoj.taskfs.supervisor' in query else CATALOG_ID if 'zoj.catalog_id' in query else CATALOG_DIGEST if 'zoj.catalog_digest' in query else 'v2' if 'index' in query else 'sha256:'+'a'*64
         return SimpleNamespace(returncode=0,stdout=value)
     monkeypatch.setattr(editor_executor.subprocess,'run',inspect_image)
     monkeypatch.setenv('JUDGE_OBJECT_URL_ORIGINS','https://zoj.kr')
@@ -198,7 +200,7 @@ def test_native_compiler_descriptor_allowance_is_scoped(native,compile_language,
 
 
 @pytest.mark.parametrize(("language","expected"), [("csharp","nofile=1024:1024"),("cpp17","nofile=256:256"),(None,"nofile=256:256")])
-def test_only_csharp_compile_raises_the_container_descriptor_cap(monkeypatch,tmp_path,language,expected):
+def test_only_csharp_compile_raises_the_container_descriptor_cap(monkeypatch,tmp_path,language,expected,simulated_editor_taskfs):
     from io import BytesIO
     value=wire({},[TOOLS["python311"],"-c","pass"],compile_language=language)
     archive=pack(value)
@@ -259,3 +261,12 @@ def test_native_fixture_preserves_optional_memory_budget(tmp_path, monkeypatch, 
     assert captured["budget"] is None
     assert captured["node"].startswith("catalog-smoke-editor-ci-")
     assert (captured["node"] == requested_node) == requested_node.startswith("catalog-smoke-editor-ci-")
+
+
+def test_old_sdk_cannot_ignore_new_taskfs_policy_with_same_catalog(monkeypatch):
+    def inspect(args,**kw):
+        query=args[-1]
+        value=CATALOG_ID if 'zoj.catalog_id' in query else CATALOG_DIGEST if 'zoj.catalog_digest' in query else '' if 'zoj.taskfs.supervisor' in query else 'v2' if 'index' in query else 'sha256:'+'a'*64
+        return SimpleNamespace(returncode=0,stdout=value)
+    monkeypatch.setattr(editor_executor.subprocess,'run',inspect)
+    assert EditorExecutor('old-runtime','old-renderer').capabilities==[]

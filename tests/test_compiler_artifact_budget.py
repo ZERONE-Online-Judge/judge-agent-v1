@@ -16,7 +16,7 @@ def functions():
     tree = ast.parse((Path(__file__).resolve().parents[1] / 'editor-runtime/execute.py').read_text())
     names = {'ArtifactBudgetError', 'execution_directory', 'artifact_directory', 'artifact_root',
              'artifact_parts', 'artifact_bytes', 'artifact_subdirectory', 'artifact_candidates', 'set_execution_ownership',
-             'prepare_standard_stream', 'prepare_interactive_streams',
+             'prepare_standard_stream', 'prepare_interactive_streams', 'taskfs_paths',
              'collect_artifacts', 'retain_artifacts', 'encoded'}
     body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
     namespace = {'base64': base64, 'stat': stat, 'os': os, 'errno': errno, 'Path': Path,
@@ -551,3 +551,51 @@ def test_failed_interactive_pipe_preparation_closes_all_created_descriptors(tmp_
     for descriptor in proxy.created:
         with pytest.raises(OSError):
             os.fstat(descriptor)
+
+
+def test_taskfs_mount_guard_requires_exact_device_dimensions_and_private_control(tmp_path):
+    namespace=functions()
+    device=os.makedev(7,191)
+    real={name:tmp_path/name for name in ['work','streams','control']}
+    for directory in real.values():directory.mkdir(mode=0o755)
+    class LogicalPath:
+        def __init__(self,name):self.name=name
+        def lstat(self):
+            from types import SimpleNamespace
+            return SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,
+                st_dev=device if self.name!='/control' else 99)
+        def chmod(self,mode):real[self.name.removeprefix('/')].chmod(mode)
+    class LogicalOS(OSProxy):
+        def statvfs(self,directory):
+            from types import SimpleNamespace
+            return SimpleNamespace(f_blocks=1048576,f_frsize=4096,f_files=65536)
+    namespace['Path']=LogicalPath;namespace['os']=LogicalOS()
+    environ={'ZOJ_TASKFS_RDEV':str(device),'ZOJ_TASKFS_BYTES':str(4*1024**3),'ZOJ_TASKFS_INODES':'65536'}
+    root,streams,control=namespace['taskfs_paths'](environ)
+    assert root.name=='/work' and streams.name=='/streams' and control.name=='/control'
+    assert stat.S_IMODE(real['control'].stat().st_mode)==stat.S_IMODE(real['streams'].stat().st_mode)==0o700
+    with pytest.raises(RuntimeError,match='identity is missing'):namespace['taskfs_paths']({})
+    with pytest.raises(RuntimeError,match='policy changed'):namespace['taskfs_paths']({**environ,'ZOJ_TASKFS_BYTES':str(8*1024**3)})
+    class WrongDevice(LogicalPath):
+        def lstat(self):
+            info=super().lstat()
+            if self.name=='/work':info.st_dev=os.makedev(7,192)
+            return info
+    namespace['Path']=WrongDevice
+    with pytest.raises(RuntimeError,match='mount identity changed'):namespace['taskfs_paths'](environ)
+    class SharedControl(LogicalPath):
+        def lstat(self):
+            info=super().lstat()
+            info.st_dev=device
+            return info
+    namespace['Path']=SharedControl
+    with pytest.raises(RuntimeError,match='control directory'):namespace['taskfs_paths'](environ)
+
+
+def test_supervisor_writable_evidence_and_streams_use_distinct_fixed_roots():
+    source=(Path(__file__).resolve().parents[1]/'editor-runtime/execute.py').read_text()
+    assert 'config_path = control / ".editor-job.json"' in source
+    assert 'evidence = control / ".solution-metrics"' in source
+    assert 'input_path = control / ".input"' in source
+    assert 'stdout_path, error_path = streams / ".output", streams / ".stderr"' in source
+    assert 'target.chmod(0o444 if relative == ".input"' in source

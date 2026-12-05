@@ -36,7 +36,7 @@ RUN mkdir -p /opt/zoj/toolchains/go-config \
     && chmod -R a+rX /opt/zoj/toolchains/go-config
 
 FROM runtime-base AS judge-agent
-RUN apt-get update && apt-get install -y --no-install-recommends docker-cli \
+RUN apt-get update && apt-get install -y --no-install-recommends docker-cli e2fsprogs util-linux \
     && mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d \
     && curl -fsSL https://www.ucw.cz/isolate/debian/signing-key.asc -o /etc/apt/keyrings/isolate.asc \
     && printf '%s\n' 'Types: deb' 'URIs: http://www.ucw.cz/isolate/debian/' \

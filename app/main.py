@@ -13,7 +13,8 @@ from app.editor_protocol import PROTOCOL
 from app.log_forwarder import LogForwarder
 from app.settings import settings
 from app.workspace_registry import WorkspaceRegistry
-from app.memory_pool import WorkerUnhealthyError, check_healthy
+from app.taskfs import recover as recover_taskfs, TaskFSCapacityError
+from app.memory_pool import ResourceCapacityError, WorkerUnhealthyError, check_healthy
 
 import subprocess
 
@@ -134,6 +135,11 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
                     raise
                 time.sleep(1)
         print(f"[judge-agent] reported {job['judge_job_id']} status={result.status}")
+    except (TaskFSCapacityError, ResourceCapacityError):
+        # No participant verdict: stop renewal and let Core lease expiry
+        # perform its existing immutable-assignment retry.
+        print(f"[judge-agent] admission deferred job={job['judge_job_id']}: host capacity unavailable", flush=True)
+        return
     except WorkerUnhealthyError as error:
         # No participant verdict is inferred from uncertain sandbox health.
         # Stop lease renewal; Core retains ownership of expiry/retry policy.
@@ -184,6 +190,11 @@ def _run_main() -> None:
     faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
     cleanup_isolate_boxes()
     cleanup_editor_containers(settings.node_name)
+    filesystems = recover_taskfs(settings.work_root / ".taskfs")
+    if filesystems["failed"] or filesystems["invalid"]:
+        from app.memory_pool import quarantine
+        quarantine("taskfs_startup_cleanup_unconfirmed")
+        raise WorkerUnhealthyError("TaskFS startup cleanup is unconfirmed")
     recovered = WorkspaceRegistry(settings.work_root).sweep()
     print(f"[judge-agent] recovered workspaces {recovered}", flush=True)
     client = BackendClient()

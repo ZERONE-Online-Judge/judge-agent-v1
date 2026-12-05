@@ -16,6 +16,7 @@ from .editor_protocol import PROTOCOL, MAX_WIRE_BYTES, MAX_FILES_BYTES, unpack, 
 from .zip_safety import preflight_zip
 from .memory_pool import MemoryPool, physical_budget_mib, WorkerUnhealthyError, quarantine, check_healthy
 from .workspace_registry import WorkspaceRegistry
+from .taskfs_docker import DockerTaskFilesystem, recover_registered_workspaces, policy_fingerprint
 from .object_urls import resolve_object_url
 from .settings import settings
 from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, assert_assignment_profile, bundle_profile
@@ -64,7 +65,7 @@ class EditorExecutor:
                 pass
         verified_images = set(self.images) == {"runtime", "renderer"}
         for identifier in self.images.values():
-            for label, expected in [("zoj.catalog_id", CATALOG_ID), ("zoj.catalog_digest", CATALOG_DIGEST)]:
+            for label, expected in [("zoj.catalog_id", CATALOG_ID), ("zoj.catalog_digest", CATALOG_DIGEST), ("zoj.taskfs.supervisor", "v1")]:
                 check = subprocess.run(["docker", "image", "inspect", identifier, "--format", '{{ index .Config.Labels "' + label + '" }}'], capture_output=True, text=True, timeout=10)
                 verified_images = verified_images and check.returncode == 0 and check.stdout.strip() == expected
         self.capabilities = [PROTOCOL] if verified_images else []
@@ -76,7 +77,10 @@ class EditorExecutor:
             check = subprocess.run(["docker", "image", "inspect", self.images["runtime"], "--format", '{{ index .Config.Labels "zoj.runtime_policy" }}'], capture_output=True, text=True, timeout=10)
             if check.returncode == 0 and check.stdout.strip() in {"v1", "v2"}:
                 self.capabilities.append("editor-zoj-runtime-v1")
-        self.revision = hashlib.sha256(json.dumps(self.images, sort_keys=True).encode()).hexdigest() if self.capabilities else None
+        self.revision = hashlib.sha256(json.dumps({"images":self.images,
+            "taskfs_policy":policy_fingerprint(),
+            "controller":hashlib.sha256(Path(__file__).read_bytes()).hexdigest()},
+            sort_keys=True).encode()).hexdigest() if self.capabilities else None
 
     def execute(self, job, cancelled=lambda: False):
         return self._execute(job, cancelled)
@@ -148,11 +152,14 @@ class EditorExecutor:
         check_healthy()
         folder = settings.work_root / ("editor-task-" + uuid4().hex)
         with WorkspaceRegistry(settings.work_root).lease(folder, "editor"):
-            folder.mkdir()
+            folder.mkdir(mode=0o700)
             try:
                 return self._run_payload_in_workspace(payload, cancelled, cpu, folder)
             finally:
-                shutil.rmtree(folder, ignore_errors=True)
+                # An uncertain external cleanup must retain its receipt and
+                # workspace marker for a fenced restart, never orphan a loop.
+                if not list(folder.glob(".taskfs-*.json")):
+                    shutil.rmtree(folder, ignore_errors=True)
 
     def _run_payload_in_workspace(self, payload, cancelled, cpu, folder):
         config = payload["config"]
@@ -160,16 +167,25 @@ class EditorExecutor:
         # The runtime still enforces config["memory_mb"] on uploaded code.
         overhead_mb = 256 + math.ceil((sum(len(entry["base64"]) for entry in payload["files"].values()) * 3 + config["output_bytes"] * 3) / 1024**2)
         name = "zoj-editor-task-" + uuid4().hex
-        args = ["docker", "run", "-i", "--name", name, "--label", "zoj.editor.node=" + getattr(settings,"node_name","judge-demo"), "--network=none", "--read-only", "--cap-drop=ALL",
+        taskfs = DockerTaskFilesystem(folder, name,
+            {"zoj.editor.node": getattr(settings, "node_name", "judge-demo")},
+            pool_root=settings.work_root / ".taskfs")
+        args = ["docker", "run", "-i", "--init", "--name", name,
+                *(part for key, value in taskfs.labels.items() for part in ("--label", key+"="+value)),
+                "--network=none", "--read-only", "--cap-drop=ALL",
                 "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=KILL", "--cap-add=DAC_OVERRIDE",
                 "--security-opt=no-new-privileges", "--pids-limit=128", "--cpus=1",
                 f"--memory={config['memory_mb'] + overhead_mb}m", f"--memory-swap={config['memory_mb'] + overhead_mb}m",
-                "--ulimit", ("nofile=1024:1024" if config.get("compile_language") == "csharp" else "nofile=256:256"), "--ulimit", "core=0:0", "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
-                "--volume", "/work", "--workdir=/work", self.images[payload["runtime"]]]
+                "--ulimit", ("nofile=1024:1024" if config.get("compile_language") == "csharp" else "nofile=256:256"), "--ulimit", "core=0:0"]
         if cpu is not None:
             args.insert(2, f"--cpuset-cpus={cpu}")
         proc = None
         try:
+            def check():
+                if cancelled():
+                    raise RuntimeError("Editor 작업이 취소되었습니다.")
+            taskfs.open(check)
+            args.extend([*taskfs.runtime_mounts(), "--workdir=/work", self.images[payload["runtime"]]])
             with (folder / "input.json").open("w", encoding="utf-8") as stream:
                 json.dump({"config": config, "files": payload["files"], **{key: payload[key] for key in ("catalog_id", "catalog_digest", "runtime_profile_id")}}, stream)
             # The child reads its private spool; release parent base64 inputs
@@ -202,7 +218,12 @@ class EditorExecutor:
             return validate_result(result, config)
         finally:
             try:
-                remove_owned_editor_container(name)
+                try:
+                    taskfs.close()
+                except Exception as error:
+                    reason = "editor_taskfs_cleanup_unconfirmed: " + type(error).__name__
+                    quarantine(reason)
+                    raise UnreapedEditorSandbox(reason) from error
             finally:
                 if proc:
                     try:
@@ -225,6 +246,7 @@ def cleanup_editor_containers(node_name):
             if not re.fullmatch(r'[a-f0-9]{12,64}', identifier):
                 raise RuntimeError('owned editor container inventory is invalid')
             remove_owned_editor_container(identifier)
+        recover_registered_workspaces(settings.work_root)
     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
         reason = 'editor_startup_cleanup_unconfirmed: '+type(error).__name__
         quarantine(reason)
