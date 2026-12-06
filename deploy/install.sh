@@ -147,7 +147,7 @@ INTERNAL_API_BASE_URL="${INTERNAL_API_BASE_URL:-https://zoj.kr/api}"
 
 log "apt update / install base packages"
 apt-get update
-apt-get install -y ca-certificates curl gnupg lsb-release git
+apt-get install -y ca-certificates curl gnupg lsb-release git python3
 
 if ! docker compose version >/dev/null 2>&1; then
   log "Registering Docker official apt repository"
@@ -211,6 +211,9 @@ upsert_env "$ENV_FILE" "JUDGE_POLL_INTERVAL_SECONDS" "1"
 mkdir -p /var/lib/zerone-judge
 chown -R root:root /var/lib/zerone-judge
 ensure_isolate_cgroup_file
+
+log "Validating the initial agent release version"
+python3 "$SCRIPT_DIR/../scripts/check_agent_version.py" --validate-only --root "$SCRIPT_DIR/.."
 
 log "Starting judge-agent with docker compose"
 cd "$SCRIPT_DIR"

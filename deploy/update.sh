@@ -54,6 +54,11 @@ if ! command -v git >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  err "python3 not found (required for the release version check)"
+  exit 1
+fi
+
 if ! command -v docker >/dev/null 2>&1; then
   err "docker not found"
   exit 1
@@ -74,6 +79,8 @@ if [[ ! -d .git ]]; then
   err "not a git repository: $REPO_DIR"
   exit 1
 fi
+
+PREVIOUS_HEAD="$(git rev-parse HEAD)"
 
 if [[ "$MODE" == "discard" ]]; then
   log "Discarding local changes"
@@ -116,6 +123,9 @@ if [[ "${STASHED:-0}" == "1" ]]; then
     exit 1
   fi
 fi
+
+log "Checking the release version against $PREVIOUS_HEAD"
+python3 "$REPO_DIR/scripts/check_agent_version.py" --base-ref "$PREVIOUS_HEAD" --root "$REPO_DIR"
 
 cd "$SCRIPT_DIR"
 log "Rebuilding and restarting judge-agent"

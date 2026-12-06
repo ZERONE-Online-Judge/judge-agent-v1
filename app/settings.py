@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 from app.judge_catalog import CATALOG_DIGEST
+from app.version import AGENT_VERSION
 
 
 DEFAULT_OUTPUT_LIMIT_BYTES = 128 * 1024**2
@@ -16,7 +17,7 @@ class Settings:
     cpu_pinning: bool = os.getenv("JUDGE_CPU_PINNING", "true").lower() == "true"
     testcase_parallelism: int = int(os.getenv("JUDGE_TESTCASE_PARALLELISM", "4"))
     work_root: Path = Path(os.getenv("JUDGE_WORK_ROOT", "/tmp/zerone-judge"))
-    agent_version: str = "0.4.0"
+    agent_version: str = AGENT_VERSION
     taskfs_bytes: int = 4 * 1024**3
     taskfs_inodes: int = 65536
     native_taskfs_reuse: bool = os.getenv("JUDGE_NATIVE_TASKFS_REUSE", "false").lower() == "true"

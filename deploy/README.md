@@ -1,5 +1,21 @@
 # Judge Agent Standalone Deploy
 
+## 에이전트 릴리스 버전
+
+버전 원본은 `app/version.py`의 `AGENT_VERSION` 한 곳입니다. `app/`,
+`Dockerfile`, `runtime-build/`, `editor-runtime/`, `deploy/`의 실행 코드나
+설정을 바꾸는 릴리스는 이전 버전보다 높은 SemVer로 올립니다.
+예를 들어 `0.4.1` 이후 성능 수정 릴리스는 `0.4.2` 이상이어야 합니다.
+문서·테스트만 바꿀 때는 버전 증가가 필요하지 않습니다. 빌드 메타데이터만
+바꾸는 것은 버전 증가로 인정하지 않습니다.
+
+CI는 PR의 base SHA 또는 push 이전 SHA와 비교합니다. 배포 전에 같은 검사를
+`python scripts/check_agent_version.py --base-ref <이전 커밋>`으로 실행하세요.
+버전은 이미지의 Settings, 등록·heartbeat와 실행 fingerprint에 반영됩니다.
+커밋 개수나 이미지 태그로 버전을 자동 생성하거나 Docker ARG로 덮어쓰지 않습니다.
+`update.sh`도 업데이트 전 HEAD와 비교하며 stash 복원 뒤, 이미지 빌드 전에
+검사합니다. 초기 `install.sh`는 이전 릴리스 없이 버전 형식과 연결을 검사합니다.
+
 ## 꺼져 있던 6·7번 복귀
 
 승인 기록이 없는 6·7번은 `deploy/resume-approved-agents.sh`를 pve01 root에서
