@@ -238,8 +238,9 @@ def test_backing_flush_is_inner_syncfs_then_owned_fd_with_deadline(tmp_path, mon
     created, state = filesystem_model
     observed = []
     monkeypatch.setattr(poolmod, '_call', lambda name, *args: observed.append((name, args)))
+    monkeypatch.setattr(poolmod, 'verify_flush_helper', lambda path: None)
     def child(command, **kwargs):
-        assert command[:3] == [poolmod.sys.executable, '-I', '-B']
+        assert command[0] == str(poolmod.FLUSH_HELPER) and len(command) == 2
         descriptor = kwargs['pass_fds'][0]
         assert str(descriptor) == command[-1] and kwargs['timeout'] == 15
         assert os.fstat(descriptor).st_ino == created[0].image_identity
@@ -256,6 +257,7 @@ def test_backing_flush_is_inner_syncfs_then_owned_fd_with_deadline(tmp_path, mon
 def test_backing_flush_timeout_closes_fd_and_never_claims_memory_was_freed(tmp_path, monkeypatch, filesystem_model):
     created, state = filesystem_model
     monkeypatch.setattr(poolmod, '_call', lambda *args: None)
+    monkeypatch.setattr(poolmod, 'verify_flush_helper', lambda path: None)
     descriptors = []
     def child(command, **kwargs):
         descriptors.extend(kwargs['pass_fds'])

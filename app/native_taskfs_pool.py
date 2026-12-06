@@ -14,13 +14,13 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
-import sys
 from threading import Condition
 from uuid import uuid4
 
 from .memory_pool import WorkerUnhealthyError, check_healthy, quarantine
 from .taskfs import (TaskFilesystem, TaskFSError, TaskFSIdentityError,
                      TaskFSCapacityError, DEFAULT_INODES, _call, require)
+from .taskfs_flush import FLUSH_HELPER, verify_flush_helper
 
 
 class _ResetResidual(RuntimeError):
@@ -43,11 +43,10 @@ def _drop_backing_cache(arena):
         opened = os.fstat(descriptor)
         require((opened.st_dev, opened.st_ino) == (before.st_dev, before.st_ino),
                 'Cached taskFS backing identity changed while opened')
-        # A short trusted child provides a deadline around filesystem flush.
+        # The image-built trusted child retains the same deadline and syscalls.
         # DONTNEED is a kernel hint, not a guarantee of zero resident memory.
-        code = ('import os,sys;f=int(sys.argv[1]);os.fsync(f);'
-                'os.posix_fadvise(f,0,0,os.POSIX_FADV_DONTNEED)')
-        result = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(descriptor)],
+        verify_flush_helper(FLUSH_HELPER)
+        result = subprocess.run([str(FLUSH_HELPER), str(descriptor)],
                                 pass_fds=(descriptor,), capture_output=True, timeout=15)
         if result.returncode:
             raise TaskFSError('Cached taskFS backing flush failed')

@@ -48,6 +48,8 @@ WORKDIR /app
 COPY app ./app
 COPY app/go_cache_prog.py /usr/local/lib/zoj-go-cache-prog.py
 RUN chmod 644 /usr/local/lib/zoj-go-cache-prog.py
+COPY runtime-build/install-taskfs-flush.py /tmp/install-taskfs-flush.py
+RUN python /tmp/install-taskfs-flush.py && rm /tmp/install-taskfs-flush.py
 CMD ["python", "-m", "app.main"]
 
 LABEL zoj.catalog_id="boj-2026-12-v1"

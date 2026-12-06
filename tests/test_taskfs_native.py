@@ -179,6 +179,8 @@ def test_failed_startup_taskfs_recovery_prevents_registration(tmp_path,monkeypat
 
 
 def test_native_fingerprint_changes_when_only_taskfs_source_changes(monkeypatch):
+    from app import taskfs_flush
+    monkeypatch.setattr(taskfs_flush,'verify_flush_helper',lambda:{'binary_sha256':'frozen'})
     monkeypatch.setattr(runtime_policy,'verify_go_cache_helper',lambda:None)
     monkeypatch.setattr(runtime_policy,'verify_go_telemetry_config',lambda:None)
     monkeypatch.setattr(runtime_policy,'TOOLS',{})

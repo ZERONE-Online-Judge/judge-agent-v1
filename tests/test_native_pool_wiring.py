@@ -182,6 +182,8 @@ def test_actor_flag_requires_isolate_and_all_fds_clean(tmp_path, monkeypatch, fa
 
 
 def test_fingerprint_binds_pool_source_and_effective_flag(tmp_path, monkeypatch):
+    from app import taskfs_flush
+    monkeypatch.setattr(taskfs_flush, 'verify_flush_helper', lambda: {'binary_sha256': 'frozen'})
     monkeypatch.setattr(runtime_policy, "verify_go_cache_helper", lambda: None)
     monkeypatch.setattr(runtime_policy, "verify_go_telemetry_config", lambda: None)
     monkeypatch.setattr(runtime_policy, "TOOLS", {})
