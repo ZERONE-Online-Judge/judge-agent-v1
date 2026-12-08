@@ -1,4 +1,4 @@
-"""Build the trusted FD-only flush child inside the pinned judge-agent image."""
+"""Build the trusted FD-flush/live-shm-unmount child in the pinned image."""
 import hashlib
 import json
 from pathlib import Path

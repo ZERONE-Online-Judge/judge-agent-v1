@@ -61,6 +61,7 @@ def test_one_canonical_version_is_used_by_settings_registration_and_heartbeat(mo
 
 
 def test_version_source_and_value_change_the_execution_fingerprint(tmp_path, monkeypatch):
+    monkeypatch.setattr(version, "AGENT_VERSION", "0.4.1")
     monkeypatch.setattr(runtime_policy, "verify_go_cache_helper", lambda: None)
     monkeypatch.setattr(runtime_policy, "verify_go_telemetry_config", lambda: None)
     monkeypatch.setattr(taskfs_flush, "verify_flush_helper", lambda: {"binary_sha256": "frozen"})

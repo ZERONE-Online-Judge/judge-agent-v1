@@ -208,8 +208,12 @@ def test_only_csharp_compile_raises_the_container_descriptor_cap(monkeypatch,tmp
     monkeypatch.setattr(editor_executor,"resolve_object_url",lambda *args:"synthetic-object")
     monkeypatch.setattr(editor_executor,"urlopen",lambda *args,**kwargs:BytesIO(archive))
     calls=[]
-    def capture(args,**kwargs):
+    def create(args,**kwargs):
         calls.append(args)
+        return simulated_editor_taskfs(args,**kwargs)
+    monkeypatch.setattr(editor_executor.subprocess,"run",create)
+    def capture(args,**kwargs):
+        assert args[:4]==['docker','start','-a','-i']
         raise RuntimeError("captured isolated launch")
     monkeypatch.setattr(editor_executor.subprocess,"Popen",capture)
     instance=EditorExecutor.__new__(EditorExecutor);instance.images={"runtime":"sha256:"+"a"*64};instance.capabilities=["editor-execute-v1"]

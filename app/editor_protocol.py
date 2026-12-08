@@ -14,6 +14,12 @@ from .zip_safety import preflight_zip
 
 PROTOCOL = "editor-execute-v1"
 FORMAT = "zoj-editor-execute-v1"
+BATCH_PROTOCOL = "editor-tool-batch-v1"
+BATCH_FORMAT = "zoj-editor-tool-batch-v1"
+BATCH_RESULT_FORMAT = "zoj-editor-tool-batch-result-v1"
+TOOL_KINDS = {"compile", "generator", "validator", "checker", "render", "package-build"}
+MAX_BATCH_ITEMS = 4
+MAX_BATCH_MANIFEST_BYTES = MAX_BATCH_ITEMS * 2 * 1024**2
 MAX_FILES_BYTES = 512 * 1024**2
 MAX_WIRE_BYTES = 768 * 1024**2
 KINDS = {"prepare", "verify", "validator-tests", "checker-tests", "stress", "package", "render"}
@@ -212,4 +218,166 @@ def validate_result(value, limits):
         total += len(encoded(content, 32 * 1024**2))
         if total > (compiler_artifact_budget(language) if language is not None else 32*1024**2):
             raise ValueError("Artifacts exceed limit")
+    return value
+
+
+def _batch_header(value):
+    fields = {"format", "operation_id", "job_kind", "runtime", "items", "catalog_id", "catalog_digest", "runtime_profile_id"}
+    if (not isinstance(value, dict) or set(value) != fields or value["format"] != BATCH_FORMAT
+            or not re.fullmatch(r"[a-f0-9]{32}", value["operation_id"])
+            or value["job_kind"] not in KINDS or value["runtime"] not in {"runtime", "renderer"}
+            or not isinstance(value["items"], list) or not 1 <= len(value["items"]) <= MAX_BATCH_ITEMS):
+        raise ValueError("Invalid tool batch")
+    assert_assignment_profile(value)
+    if value["runtime_profile_id"] != bundle_profile("editor-" + value["runtime"] + "-v2")["runtime_profile_id"]:
+        raise ValueError("runtime_profile_mismatch")
+
+
+def _batch_child(value, entry):
+    if not isinstance(entry, dict) or set(entry) != {"tool_kind", "payload"} or entry["tool_kind"] not in TOOL_KINDS:
+        raise ValueError("Invalid tool kind")
+    child = entry["payload"]
+    fields = {"format", "operation_id", "job_kind", "runtime", "config", "files", "catalog_id", "catalog_digest", "runtime_profile_id"}
+    if (not isinstance(child, dict) or set(child) != fields or child["format"] != FORMAT
+            or not re.fullmatch(r"[a-f0-9]{32}", child["operation_id"])
+            or any(child[k] != value[k] for k in ("job_kind", "runtime", "catalog_id", "catalog_digest", "runtime_profile_id"))):
+        raise ValueError("Invalid tool batch child")
+    config(child["config"])
+    if ((entry["tool_kind"] == "compile") != (child["config"]["compile_language"] is not None)
+            or (entry["tool_kind"] == "render") != (child["runtime"] == "renderer")
+            or child["config"].get("interactive")):
+        raise ValueError("Tool batch role mismatch")
+    return child
+
+
+def _batch_output_budget(items):
+    total = sum(e["payload"]["config"]["output_bytes"] + (
+        compiler_artifact_budget(e["payload"]["config"]["compile_language"])
+        if e["payload"]["config"]["compile_language"] is not None else 32 * 1024**2
+    ) for e in items)
+    if total > MAX_FILES_BYTES:
+        raise ValueError("Tool batch result budget exceeds limit")
+
+
+def pack_batch(value):
+    """Producer helper: existing v1 children, deduplicated bounded blob ZIP."""
+    _batch_header(value)
+    blobs, items, seen, total = {}, [], set(), 0
+    for entry in value["items"]:
+        child = _batch_child(value, entry)
+        validate_payload(child)
+        if child["operation_id"] in seen or child["operation_id"] == value["operation_id"]:
+            raise ValueError("Duplicate tool operation")
+        seen.add(child["operation_id"])
+        files = {}
+        for name, source in child["files"].items():
+            body = encoded(source["base64"], MAX_FILES_BYTES)
+            total += len(body)
+            if total > MAX_FILES_BYTES:
+                raise ValueError("Tool batch files exceed limit")
+            digest = hashlib.sha256(body).hexdigest()
+            blobs[digest] = body
+            files[name] = {"sha256": digest, "executable": source["executable"]}
+        manifest_child = {**child, "files": files}
+        if len(json.dumps(manifest_child).encode()) > 2 * 1024**2:
+            raise ValueError("Tool manifest exceeds limit")
+        items.append({"tool_kind": entry["tool_kind"], "payload": manifest_child})
+    _batch_output_budget(items)
+    manifest = json.dumps({**value, "items": items}, sort_keys=True).encode()
+    if len(manifest) > MAX_BATCH_MANIFEST_BYTES:
+        raise ValueError("Tool batch manifest exceeds limit")
+    target = io.BytesIO()
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", manifest)
+        for digest, body in sorted(blobs.items()):
+            archive.writestr("blobs/" + digest, body)
+    result = target.getvalue()
+    if len(result) > MAX_WIRE_BYTES:
+        raise ValueError("Tool batch archive exceeds limit")
+    return result
+
+
+def batch_index(stream):
+    """Inspect bounded metadata only. Uploaded files stay on disk before leases."""
+    stream.seek(0, 2)
+    if stream.tell() > MAX_WIRE_BYTES:
+        raise ValueError("Tool batch archive exceeds limit")
+    stream.seek(0)
+    preflight_zip(stream, max_entries=MAX_BATCH_ITEMS * 2000 + 1,
+                  max_directory_bytes=(MAX_BATCH_ITEMS * 2000 + 1) * 512)
+    stream.seek(0)
+    with zipfile.ZipFile(stream) as archive:
+        entries = archive.infolist()
+        if (len({e.filename for e in entries}) != len(entries)
+                or sum(e.file_size for e in entries) > MAX_FILES_BYTES + MAX_BATCH_MANIFEST_BYTES):
+            raise ValueError("Invalid tool batch archive")
+        for entry in entries:
+            mode = stat.S_IFMT(entry.external_attr >> 16)
+            if (entry.flag_bits & 1 or mode not in {0, stat.S_IFREG}
+                    or (entry.filename != "manifest.json" and not re.fullmatch(r"blobs/[a-f0-9]{64}", entry.filename))):
+                raise ValueError("Unsafe tool batch entry")
+        if archive.getinfo("manifest.json").file_size > MAX_BATCH_MANIFEST_BYTES:
+            raise ValueError("Tool batch manifest exceeds limit")
+        value = json.loads(archive.read("manifest.json"))
+        _batch_header(value)
+        seen, hashes, total = set(), set(), 0
+        for entry in value["items"]:
+            child = _batch_child(value, entry)
+            if child["operation_id"] in seen or child["operation_id"] == value["operation_id"]:
+                raise ValueError("Duplicate tool operation")
+            seen.add(child["operation_id"])
+            if len(json.dumps(child).encode()) > 2 * 1024**2:
+                raise ValueError("Tool manifest exceeds limit")
+            files = child["files"]
+            if not isinstance(files, dict) or not 1 <= len(files) <= 2000 or ".input" not in files:
+                raise ValueError("Invalid tool files")
+            for name, source in files.items():
+                path(name)
+                if (not isinstance(source, dict) or set(source) != {"sha256", "executable"}
+                        or type(source["executable"]) is not bool
+                        or not re.fullmatch(r"[a-f0-9]{64}", source["sha256"])):
+                    raise ValueError("Invalid tool file reference")
+                leaf = "blobs/" + source["sha256"]
+                total += archive.getinfo(leaf).file_size
+                hashes.add(leaf)
+            if total > MAX_FILES_BYTES:
+                raise ValueError("Tool batch files exceed limit")
+        _batch_output_budget(value["items"])
+        if {e.filename for e in entries} != {"manifest.json", *hashes}:
+            raise ValueError("Unexpected tool batch files")
+    return value
+
+
+def extract_batch_item(stream, entry, target, check=lambda: None):
+    """Create an ordinary v1 ZIP using bounded streaming, without base64 decode."""
+    child = entry["payload"]
+    stream.seek(0)
+    with zipfile.ZipFile(stream) as source, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as destination:
+        destination.writestr("manifest.json", json.dumps(child, sort_keys=True).encode())
+        for digest in sorted({f["sha256"] for f in child["files"].values()}):
+            leaf = "blobs/" + digest
+            hashed = hashlib.sha256()
+            with source.open(leaf) as inp, destination.open(leaf, "w") as out:
+                while True:
+                    check()
+                    chunk = inp.read(1024**2)
+                    if not chunk:
+                        break
+                    hashed.update(chunk)
+                    out.write(chunk)
+            if hashed.hexdigest() != digest:
+                raise ValueError("Tool file integrity mismatch")
+    target.seek(0)
+
+
+def validate_batch_result(value, expected):
+    if (not isinstance(value, dict) or set(value) != {"format", "operation_id", "items"}
+            or value["format"] != BATCH_RESULT_FORMAT or value["operation_id"] != expected["operation_id"]
+            or not isinstance(value["items"], list) or len(value["items"]) != len(expected["items"])):
+        raise ValueError("Invalid tool batch result")
+    for actual, entry in zip(value["items"], expected["items"]):
+        if (not isinstance(actual, dict) or set(actual) != {"operation_id", "tool_kind", "result"}
+                or actual["operation_id"] != entry["payload"]["operation_id"] or actual["tool_kind"] != entry["tool_kind"]):
+            raise ValueError("Tool result identity mismatch")
+        validate_result(actual["result"], entry["payload"]["config"])
     return value

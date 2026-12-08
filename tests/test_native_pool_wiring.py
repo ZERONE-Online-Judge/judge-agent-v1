@@ -27,7 +27,7 @@ def executor(tmp_path):
 def test_existing_path_never_opens_a_pool(tmp_path, monkeypatch, flag, mode):
     value = executor(tmp_path)
     value.sandbox_mode = mode
-    monkeypatch.setattr(module, "settings", SimpleNamespace(native_taskfs_reuse=flag))
+    monkeypatch.setattr(module, "settings", SimpleNamespace(native_taskfs_reuse=flag,native_taskfs_shm_journal=True))
     monkeypatch.setattr(module, "NativeTaskFSPool", lambda *a, **k: pytest.fail("Unexpected pool"))
     marker = object()
     def run(self, *args):
@@ -37,18 +37,21 @@ def test_existing_path_never_opens_a_pool(tmp_path, monkeypatch, flag, mode):
     assert value._run_testcases([], tmp_path, {}, [{}], "source") is marker
 
 
+@pytest.mark.parametrize('journal',[False,True])
 @pytest.mark.parametrize("parallelism,cases,wanted", [(1, 8, 1), (2, 8, 2), (9, 8, 2), (2, 1, 1)])
-def test_pool_is_bounded_and_belongs_to_only_one_job(tmp_path, monkeypatch, parallelism, cases, wanted):
+def test_pool_is_bounded_and_belongs_to_only_one_job(tmp_path, monkeypatch, parallelism, cases, wanted,journal):
     value = executor(tmp_path)
     value.testcase_parallelism = parallelism
     cancelled = lambda: False
     value._cancelled = cancelled
-    monkeypatch.setattr(module, "settings", SimpleNamespace(native_taskfs_reuse=True))
+    monkeypatch.setattr(module, "settings", SimpleNamespace(native_taskfs_reuse=True,native_taskfs_shm_journal=journal,native_file_io=False))
     pools = []
     class Pool:
-        def __init__(self, root, max_arenas, cancelled):
+        def __init__(self, root, max_arenas, cancelled, kernel_probes=False,shm_journal=False):
             assert root == tmp_path / ".taskfs" and max_arenas == wanted
             assert cancelled is value._cancelled
+            assert kernel_probes is False
+            assert shm_journal is journal and not module.settings.native_file_io
             self.closed = False
             pools.append(self)
         def __enter__(self):

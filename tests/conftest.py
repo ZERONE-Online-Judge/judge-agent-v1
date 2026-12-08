@@ -63,9 +63,23 @@ def simulated_editor_taskfs(monkeypatch):
     tests never request this fixture. Native taskFS simulation stays separate.
     """
     from app import editor_executor
+    import hashlib
+    owners,created={},{}
     class FixedTaskFilesystem:
-        def __init__(self,folder,name,labels,**kwargs): self.labels=labels
+        def __init__(self,folder,name,labels,**kwargs):
+            self.labels=labels;self.name=name;self.value={'volume':'finite-'+name};owners[name]=self
         def open(self,check): check()
         def runtime_mounts(self): return []
         def close(self): pass
     monkeypatch.setattr(editor_executor,'DockerTaskFilesystem',FixedTaskFilesystem)
+    def create(args,**kwargs):
+        assert args[:2]==['docker','create']
+        name=args[args.index('--name')+1];cid=hashlib.sha256(name.encode()).hexdigest();created[cid]=args
+        return SimpleNamespace(returncode=0,stdout=cid,stderr='')
+    def inspect(kind,cid):
+        args=created[cid];name=args[args.index('--name')+1];fs=owners[name]
+        memory=int(next(x for x in args if x.startswith('--memory=')).split('=')[1][:-1])*1024**2
+        cpu=next((x.split('=')[1]for x in args if x.startswith('--cpuset-cpus=')),'')
+        return dict(Id=cid,Name='/'+name,Image=args[-1],Config={'Labels':fs.labels},State=dict(Status='created',Running=False,Pid=0),HostConfig=dict(NetworkMode='none',ReadonlyRootfs=True,Privileged=False,NanoCpus=10**9,Memory=memory,MemorySwap=memory,PidsLimit=128,CpusetCpus=cpu),Mounts=[dict(Type='volume',Name='control'if d=='/control'else fs.value['volume'],Destination=d,RW=True)for d in('/work','/streams','/control')])
+    monkeypatch.setattr(editor_executor,'taskfs_inspect',inspect)
+    return create

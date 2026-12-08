@@ -1,8 +1,11 @@
 {
   "canonical_source": "judge-agent-v1/app/taskfs.py",
-  "sha256": "e13ee3325de569a8ae2de27a7afecf791b85e3a9486993191fd1ef691c34db28",
+  "sha256": "b1ccab1d3e4f2636f1264dc459013eb61da5262e9b0fbb02e700e58b1e82b87e",
   "shared_semantics": "Per-invocation finite disk4GiB/inodes65536; separate existing RAM tmp128MiB/shm64MiB; strict owned Docker/loop cleanup",
-  "base_engine_revision": "ff733869dd70c1b2d67a85a71addf329ad532f79",
-  "delta": "Confirm post-own-detach UUID reuse only after fresh exact-image association absence within the original deadline; retain bounded trusted helper causes",
-  "previous_engine_revision": "767c6c39fccfe22abb6cca7e7a6368a759101725"
+  "base_engine_revision": "2e1cdd7285a0db9c22f87a0c5642d79a4e822e71",
+  "delta": "Shared Native/Editor state reader discards every otherwise-private zero-link snapshot and reopens on a fresh attempt; strict all-linked stable FD/path/folder/ctime/bytes/schema acceptance is unchanged; eight attempts, at most seven post-close sleep(0) yields,100ms retry-admission budget after first zero; no hard syscall deadline; writer/allocation/memory/size/journal/cleanup unchanged",
+  "previous_engine_revision": "34fe91247fe7d68d90835b670d379ebaad997ef1",
+  "previous_engine_sha256": "35ed400bc28629127c65906a10e67709ba8bae63582adbc2b7cee40cf0acda25",
+  "helper_source_requalification_required": true,
+  "legacy_v1_engine_sha256": "e13ee3325de569a8ae2de27a7afecf791b85e3a9486993191fd1ef691c34db28"
 }

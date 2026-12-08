@@ -171,3 +171,54 @@ def test_native_runtime_identity_binds_binary_and_source(monkeypatch, tmp_path):
     monkeypatch.setattr(taskfs_flush,'verify_flush_helper',unavailable)
     with pytest.raises(RuntimeError,match='Missing trusted child'):
         runtime_policy.runtime_fingerprint()
+
+
+@pytest.fixture
+def unmount_fault(tmp_path):
+    source,library=tmp_path/'umount-fault.c',tmp_path/'umount-fault.so'
+    source.write_text('#include <errno.h>\n#include <fcntl.h>\n#include <stdio.h>\n'
+        '#include <stdlib.h>\n#include <unistd.h>\n'
+        'int umount2(const char *path,int flags){(void)path;char body[32];'
+        'int n=snprintf(body,sizeof(body),"%d\\n",flags);'
+        'int fd=open(getenv("CALL_LOG"),O_WRONLY|O_CREAT|O_APPEND,0600);'
+        'if(fd<0||write(fd,body,(size_t)n)!=n)_exit(91);close(fd);'
+        'errno=atoi(getenv("CALL_ERRNO"));return atoi(getenv("CALL_RESULT"));}\n')
+    subprocess.run(['gcc','-shared','-fPIC','-Wall','-Wextra','-Werror',str(source),'-o',str(library)],
+                   check=True,capture_output=True,timeout=15)
+    path=tmp_path/('task-'+'a'*32)/'shm';path.mkdir(parents=True)
+    log=tmp_path/'calls'
+    return path,log,dict(os.environ,LD_PRELOAD=str(library),CALL_LOG=str(log),CALL_ERRNO='0',CALL_RESULT='0')
+
+
+@pytest.mark.parametrize('number,result,expected',[
+    (0,0,0),(errno.EIO,0,0),(errno.EBUSY,-1,errno.EBUSY),
+    (errno.EPERM,-1,errno.EPERM),(errno.EIO,-1,errno.EIO),(errno.EINTR,-1,errno.EINTR)])
+def test_new_shm_mode_calls_normal_syscall_once_and_returns_exact_errno(helper,unmount_fault,number,result,expected):
+    path,log,environment=unmount_fault
+    environment.update(CALL_ERRNO=str(number),CALL_RESULT=str(result))
+    value=subprocess.run([str(helper),'--umount-shm',str(path)],env=environment,
+                         capture_output=True,timeout=3)
+    assert value.returncode==0 and value.stdout==f'{expected}\n'.encode() and value.stderr==b''
+    assert log.read_bytes()==b'0\n'  # flags=0, exactly once, including EINTR/EBUSY.
+    assert path.is_dir()
+
+
+@pytest.mark.parametrize('fault',['relative','basename','token','parent_link','final_link','dotdot','control','missing','too_long','unknown_mode'])
+def test_new_shm_mode_rejects_unsafe_paths_without_syscall(helper,unmount_fault,tmp_path,fault):
+    path,log,environment=unmount_fault
+    mode='--umount-shm'
+    if fault=='relative':path=Path('task-'+'a'*32)/'shm'
+    elif fault=='basename':path=path.parent/'work';path.mkdir()
+    elif fault=='token':path=tmp_path/'task-invalid'/'shm';path.mkdir(parents=True)
+    elif fault=='parent_link':
+        alias=tmp_path/('task-'+'b'*32);alias.symlink_to(path.parent,target_is_directory=True);path=alias/'shm'
+    elif fault=='final_link':
+        path.rmdir();path.symlink_to(tmp_path,target_is_directory=True)
+    elif fault=='dotdot':path=str(path.parent/'..'/path.parent.name/'shm')
+    elif fault=='control':path=str(tmp_path)+'\n/task-'+'a'*32+'/shm'
+    elif fault=='missing':path.rmdir()
+    elif fault=='too_long':path='/'+'a'*4096
+    elif fault=='unknown_mode':mode='--umount-force'
+    value=subprocess.run([str(helper),mode,str(path)],env=environment,capture_output=True,timeout=3)
+    assert value.returncode in (64,65) and value.stdout==value.stderr==b''
+    assert not log.exists()

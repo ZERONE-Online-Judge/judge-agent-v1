@@ -31,12 +31,18 @@ def test_failed_taskfs_cleanup_reaps_cli_and_preserves_receipt(tmp_path,monkeypa
     class UnconfirmedTaskFS:
         def __init__(self,folder,name,labels,**kwargs):
             self.labels=labels
+            state['name']=name;state['labels']=labels;self.value={'volume':'finite'}
             self.receipt=folder/('.taskfs-'+'a'*32+'.json')
             self.receipt.write_text('synthetic durable identity')
         def open(self,check):check()
         def runtime_mounts(self):return []
         def close(self):raise DockerTaskFSError('synthetic actor/volume removal timeout')
     monkeypatch.setattr(editor_executor,'DockerTaskFilesystem',UnconfirmedTaskFS)
+    monkeypatch.setattr(editor_executor.subprocess,'run',lambda *_a,**_k:SimpleNamespace(returncode=0,stdout='c'*64,stderr=''))
+    monkeypatch.setattr(editor_executor,'taskfs_inspect',lambda *_:dict(Id='c'*64,Name='/'+state['name'],Image='sha256:'+'a'*64,
+        Config={'Labels':state['labels']},State=dict(Status='created',Running=False,Pid=0),
+        HostConfig=dict(NetworkMode='none',ReadonlyRootfs=True,Privileged=False,NanoCpus=10**9,Memory=385*1024**2,MemorySwap=385*1024**2,PidsLimit=128,CpusetCpus=''),
+        Mounts=[dict(Type='volume',Name='control'if d=='/control'else'finite',Destination=d,RW=True)for d in('/work','/streams','/control')]))
     instance=EditorExecutor.__new__(EditorExecutor);instance.images={'runtime':'sha256:'+'a'*64}
     payload={'runtime':'runtime','catalog_id':'fixture','catalog_digest':'fixture','runtime_profile_id':'fixture',
         'files':{},'config':{'memory_mb':128,'output_bytes':1024,'wall_seconds':1,'compile_language':None,

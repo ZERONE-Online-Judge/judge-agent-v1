@@ -57,14 +57,24 @@ def runtime_fingerprint():
         versions.append([name, executable, result.stdout.strip(), result.stderr.strip()])
     root = Path(__file__).parent
     sources = {name: hashlib.sha256((root/name).read_bytes()).hexdigest()
-               for name in ("executor.py", "taskfs.py", "taskfs_native.py", "native_taskfs_pool.py", "taskfs_flush.py", "taskfs_flush.c", "taskfs_docker.py", "checker_cache.py", "memory_pool.py", "workspace_registry.py", "cpu_pool.py", "main.py", "zip_safety.py", "runtime_policy.py", "editor_executor.py", "settings.py", "version.py", "go_cache_prog.py", "judge_catalog.py", "editor_protocol.py") if (root/name).is_file()}
+               for name in ("executor.py", "native_file_io.py", "owned_capture.py", "output_files.py", "case_file_text.py", "file_failure_text.py", "checker_file_staging.py", "snapshot_lease.py", "disk_spool.py", "object_http.py", "process_wait.py", "taskfs_identity.py", "taskfs.py", "taskfs_native.py", "native_taskfs_pool.py", "taskfs_flush.py", "taskfs_flush.c", "taskfs_docker.py", "checker_cache.py", "memory_pool.py", "workspace_registry.py", "cpu_pool.py", "main.py", "zip_safety.py", "runtime_policy.py", "editor_executor.py", "settings.py", "version.py", "go_cache_prog.py", "judge_catalog.py", "editor_protocol.py") if (root/name).is_file()}
     from .settings import settings
     from .version import AGENT_VERSION
     taskfs_policy = {"mapping_version": "native-taskfs-alias-v1", "disk_bytes": 4*1024**3,
                      "disk_inodes": 65536, "recovery_reserve_bytes": 2*1024**3,
                      "trusted_extra_bytes": {"compile": 4*1024**3, "runtime": 1024**3, "opaque": 3*1024**3},
                      "native_tmp": "finite-disk", "native_shm": "ram-half-guest",
-                     "native_job_scoped_reuse": bool(getattr(settings, "native_taskfs_reuse", False))}
+                     "native_job_scoped_reuse": bool(getattr(settings, "native_taskfs_reuse", False)),
+                     "native_shm_journal": bool(getattr(settings, "native_taskfs_shm_journal", False)),
+                     "native_kernel_identity_probes": bool(getattr(settings, "native_taskfs_kernel_probes", False)),
+                     "native_loop_query": bool(getattr(settings, "native_loop_query", False)),
+                     "native_pidfd_wait": bool(getattr(settings, "native_pidfd_wait", False)),
+                     "native_rolling_testcases": bool(getattr(settings, "native_rolling_testcases", False)),
+                     "parallel_cpu_tle_confirmation": bool(getattr(settings, "parallel_cpu_tle_confirmation", False)),
+                     "native_file_io": bool(getattr(settings, "native_file_io", False)),
+                     "native_file_io_bounded_memory": bool(getattr(settings, "native_file_io_bounded_memory", False)),
+                     "native_batch_reservation_fsync": bool(getattr(settings, "native_batch_reservation_fsync", False)),
+                     "native_object_http_reuse": os.getenv("JUDGE_OBJECT_HTTP_REUSE", "false").lower() == "true"}
     return hashlib.sha256(json.dumps([CATALOG_DIGEST, AGENT_VERSION, jvm_options(256), versions, sources, taskfs_policy, flush_helper], sort_keys=True).encode()).hexdigest()
 
 

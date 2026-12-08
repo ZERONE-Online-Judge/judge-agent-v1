@@ -5,6 +5,8 @@ stop/confirm all actors and external volume references before close/recovery.
 The private state/backing image are never mounted into an untrusted actor.
 """
 import json
+import hashlib
+import struct
 import fcntl
 import errno
 from contextlib import contextmanager
@@ -16,6 +18,7 @@ import stat
 import subprocess
 import time
 from uuid import UUID, uuid4
+from threading import RLock
 
 from .workspace_registry import WorkspaceRegistry
 
@@ -162,6 +165,37 @@ def _extra_reservations(root):
     return total
 
 
+def _validated_state(value, token):
+    required = {'version', 'token', 'size_bytes', 'inode_limit', 'extra_reserved_bytes', 'filesystem_uuid',
+                'image_identity', 'loop_device', 'loop_rdev', 'namespace', 'shm', 'stage'}
+    require(isinstance(value, dict) and set(value) == required and value['version'] == 1
+            and value['token'] == token and value['stage'] in STAGES,
+            'Invalid taskFS state')
+    require(isinstance(value['size_bytes'], int) and MIN_BYTES <= value['size_bytes'] <= DEFAULT_BYTES
+            and value['size_bytes'] % 4096 == 0 and isinstance(value['inode_limit'], int)
+            and 64 <= value['inode_limit'] <= DEFAULT_INODES, 'Invalid taskFS stored limits')
+    require(str(UUID(value['filesystem_uuid'])) == value['filesystem_uuid'], 'Invalid taskFS UUID')
+    require(value['extra_reserved_bytes'] in TRUSTED_EXTRA_BYTES, 'Invalid trusted-spool reservation')
+    identity = value['image_identity']
+    require(identity is None or (isinstance(identity, list) and len(identity) == 2
+            and all(isinstance(n, int) and n >= 0 for n in identity)), 'Invalid backing identity')
+    require(value['loop_device'] is None or (isinstance(value['loop_device'], str)
+            and LOOP.fullmatch(value['loop_device'])), 'Invalid stored loop device')
+    require((value['loop_device'] is None and value['loop_rdev'] is None)
+            or (value['loop_device'] is not None and isinstance(value['loop_rdev'], int)
+                and not isinstance(value['loop_rdev'], bool) and value['loop_rdev'] > 0),
+            'Invalid loop device identity')
+    ram = value['shm']
+    require(ram is None or (isinstance(ram, dict)
+            and set(ram) == {'size_bytes', 'inode_limit', 'source', 'device'}
+            and isinstance(ram['size_bytes'], int) and ram['size_bytes'] > 0
+            and ram['inode_limit'] == DEFAULT_INODES
+            and ram['source'] == 'zoj-taskfs-' + token + '-shm'
+            and (ram['device'] is None or isinstance(ram['device'], int))),
+            'Invalid taskFS shared-memory receipt')
+    return value
+
+
 class TaskFilesystem:
     def __init__(self, root, token):
         require(isinstance(token, str) and TOKEN.fullmatch(token), 'Invalid taskFS token')
@@ -290,42 +324,122 @@ class TaskFilesystem:
     def from_state(cls, root, token):
         result = cls(root, token)
         result._folder()
-        info = result.state_path.lstat()
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
-                and info.st_nlink == 1 and info.st_mode & 0o777 == 0o600 and info.st_size <= 4096,
-                'Unsafe taskFS state')
-        descriptor = os.open(result.state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor) as stream:
-            value = json.loads(stream.read(4097))
-        required = {'version', 'token', 'size_bytes', 'inode_limit', 'extra_reserved_bytes', 'filesystem_uuid',
-                    'image_identity', 'loop_device', 'loop_rdev', 'namespace', 'shm', 'stage'}
-        require(isinstance(value, dict) and set(value) == required and value['version'] == 1
-                and value['token'] == token and value['stage'] in STAGES,
-                'Invalid taskFS state')
-        require(isinstance(value['size_bytes'], int) and MIN_BYTES <= value['size_bytes'] <= DEFAULT_BYTES
-                and value['size_bytes'] % 4096 == 0 and isinstance(value['inode_limit'], int)
-                and 64 <= value['inode_limit'] <= DEFAULT_INODES, 'Invalid taskFS stored limits')
-        require(str(UUID(value['filesystem_uuid'])) == value['filesystem_uuid'], 'Invalid taskFS UUID')
-        require(value['extra_reserved_bytes'] in TRUSTED_EXTRA_BYTES, 'Invalid trusted-spool reservation')
-        identity = value['image_identity']
-        require(identity is None or (isinstance(identity, list) and len(identity) == 2
-                and all(isinstance(n, int) and n >= 0 for n in identity)), 'Invalid backing identity')
-        require(value['loop_device'] is None or (isinstance(value['loop_device'], str)
-                and LOOP.fullmatch(value['loop_device'])), 'Invalid stored loop device')
-        require((value['loop_device'] is None and value['loop_rdev'] is None)
-                or (value['loop_device'] is not None and isinstance(value['loop_rdev'], int)
-                    and not isinstance(value['loop_rdev'], bool) and value['loop_rdev'] > 0),
-                'Invalid loop device identity')
-        ram = value['shm']
-        require(ram is None or (isinstance(ram, dict)
-                and set(ram) == {'size_bytes', 'inode_limit', 'source', 'device'}
-                and isinstance(ram['size_bytes'], int) and ram['size_bytes'] > 0
-                and ram['inode_limit'] == DEFAULT_INODES
-                and ram['source'] == 'zoj-taskfs-' + token + '-shm'
-                and (ram['device'] is None or isinstance(ram['device'], int))),
-                'Invalid taskFS shared-memory receipt')
+        value = json.loads(result._read_state().decode('utf-8'))
+        if isinstance(value, dict) and value.get('version') == 2:
+            return NativeJournalTaskFilesystem._restore(result, value)
+        _validated_state(value, token)
         result._state = value
         return result
+
+    def _read_state(self):
+        """Read one linked generation; discard bounded unlinked snapshots."""
+        directory = os.open(self.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                            | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            folder = os.fstat(directory)
+
+            def folder_identity(info):
+                require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                        and not info.st_mode & 0o077, 'Unsafe taskFS control directory')
+                return info.st_dev, info.st_ino, info.st_uid, info.st_mode
+
+            pinned_folder = folder_identity(folder)
+
+            def check_folder():
+                require(folder_identity(os.fstat(directory)) == pinned_folder
+                        and folder_identity(self.folder.lstat()) == pinned_folder,
+                        'TaskFS control directory changed while reading state')
+
+            def state_identity(info):
+                # Unlinked metadata is evidence for a discarded generation only.
+                # No bytes from it can reach the schema reader or allocator.
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                        and info.st_nlink in {0, 1} and stat.S_IMODE(info.st_mode) == 0o600
+                        and 0 <= info.st_size <= 4096, 'Unsafe taskFS state')
+                return info.st_dev, info.st_ino
+
+            def contents_identity(info):
+                return info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_size, info.st_mtime_ns
+
+            publication_deadline = None
+            yield_publication = False
+
+            def discard_unlinked():
+                nonlocal publication_deadline, yield_publication
+                if publication_deadline is None:
+                    publication_deadline = time.monotonic() + 0.1
+                check_folder()
+                yield_publication = True
+
+            for _ in range(8):
+                if yield_publication:
+                    # The preceding state FD has already closed in finally.
+                    # This bounds retry admission, not filesystem syscall time.
+                    require(time.monotonic() < publication_deadline,
+                            'TaskFS publication retry budget expired')
+                    time.sleep(0)
+                    require(time.monotonic() < publication_deadline,
+                            'TaskFS publication retry budget expired')
+                    yield_publication = False
+                listed = before = after = current = None
+                raw = None
+                check_folder()
+                listed = os.stat('state.json', dir_fd=directory, follow_symlinks=False)
+                listed_identity = state_identity(listed)
+                if listed.st_nlink == 0:
+                    discard_unlinked()
+                    continue
+                descriptor = os.open('state.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                     dir_fd=directory)
+                try:
+                    before = os.fstat(descriptor)
+                    identity = state_identity(before)
+                    if before.st_nlink == 0:
+                        discard_unlinked()
+                        continue
+                    if identity != listed_identity:
+                        check_folder()
+                        continue
+                    require(contents_identity(listed) == contents_identity(before),
+                            'TaskFS state changed before reading')
+                    raw = os.pread(descriptor, 4097, 0)
+                    after = os.fstat(descriptor)
+                    require(state_identity(after) == identity,
+                            'TaskFS state descriptor identity changed')
+                    if after.st_nlink == 0:
+                        raw = None
+                        discard_unlinked()
+                        continue
+                    require(contents_identity(before) == contents_identity(after),
+                            'TaskFS state changed while reading')
+                    current = os.stat('state.json', dir_fd=directory, follow_symlinks=False)
+                    current_identity = state_identity(current)
+                    if current.st_nlink == 0:
+                        raw = None
+                        discard_unlinked()
+                        continue
+                    check_folder()
+                    if current_identity != identity:
+                        # _write publishes by replace. Never adopt an old inode,
+                        # retry a missing/unsafe path, or accept in-place writes.
+                        require(after.st_nlink <= before.st_nlink <= listed.st_nlink
+                                and (listed.st_ctime_ns == before.st_ctime_ns
+                                     or (listed.st_nlink, before.st_nlink) == (1, 0))
+                                and (before.st_ctime_ns == after.st_ctime_ns
+                                     or (before.st_nlink, after.st_nlink) == (1, 0)),
+                                'TaskFS discarded state changed unexpectedly')
+                        continue
+                    require(listed.st_nlink == before.st_nlink == after.st_nlink == current.st_nlink == 1
+                            and contents_identity(after) == contents_identity(current)
+                            and listed.st_ctime_ns == before.st_ctime_ns == after.st_ctime_ns == current.st_ctime_ns
+                            and len(raw) == before.st_size,
+                            'TaskFS state changed while reading')
+                    return raw
+                finally:
+                    os.close(descriptor)
+            raise TaskFSIdentityError('TaskFS state replacement did not stabilize')
+        finally:
+            os.close(directory)
 
     def _adopt_empty_creation_receipt(self):
         # The issued marker and durable intent precede O_EXCL. No formatter or
@@ -503,6 +617,15 @@ class TaskFilesystem:
             lease, self._lease = self._lease, None
             lease.__exit__(None, None, None)
 
+    def _control_file(self, name):
+        return name == 'state.json' or re.fullmatch(r'\.state-[a-f0-9]{32}\.tmp', name)
+
+    def _prepare_control_cleanup(self):
+        pass
+
+    def _check_control_file(self, path, info):
+        pass
+
     def close(self):
         try:
             if not self.folder.exists() and not self.folder.is_symlink():
@@ -510,8 +633,8 @@ class TaskFilesystem:
             self._folder()
             require(self._state is not None, 'Unknown taskFS cleanup state')
             names = {path.name for path in self.folder.iterdir()}
-            require(all(name in {'state.json', 'backing.ext4', 'view', 'shm'}
-                        or re.fullmatch(r'\.state-[a-f0-9]{32}\.tmp', name) for name in names),
+            require(all(name in {'backing.ext4', 'view', 'shm'}
+                        or self._control_file(name) for name in names),
                     'Unknown files in taskFS control directory')
             self._close_shm()
             rows = []
@@ -536,6 +659,7 @@ class TaskFilesystem:
                 self._verify_loop_mapping(current[0], info, mapping['name'])
                 _call('losetup', '--detach', mapping['name'])
                 self._wait_for_detach(mapping['name'])
+            self._prepare_control_cleanup()
             # Allocators read reservation metadata under this same gate. Keep
             # the final unlink/rmdir transaction invisible until it is done.
             # Never hold it while releasing the registry/path ownership lease.
@@ -545,17 +669,497 @@ class TaskFilesystem:
                 if self.mount_root.exists():
                     self.mount_root.rmdir()
                 for path in list(self.folder.iterdir()):
-                    require(path.name == 'state.json' or re.fullmatch(r'\.state-[a-f0-9]{32}\.tmp', path.name),
+                    require(self._control_file(path.name),
                             'Unknown taskFS cleanup file')
                     info = path.lstat()
                     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
                             and info.st_nlink == 1 and not info.st_mode & 0o077, 'Unsafe taskFS metadata file')
+                    self._check_control_file(path, info)
                     path.unlink()
                 self.folder.rmdir();_sync(self.registry.root)
             self._release_lease()
         except Exception as error:
             self._release_lease()
             raise TaskFSCleanupError('Exact taskFS cleanup could not be confirmed') from error
+
+
+class NativeJournalTaskFilesystem(TaskFilesystem):
+    """Opt-in native-pool storage; Editor/fresh arenas keep the v1 writer.
+
+    The fixed journal is never exposed to an actor. Both slots must validate;
+    a torn slot must not silently revive an older closed receipt. Restored
+    objects are recovery-only and still require the module's caller contract:
+    stop/confirm actors, namespaces and external references before cleanup.
+    """
+    JOURNAL = 'native-shm.journal'
+    UNCERTAIN = 'native-shm.uncertain'
+    SLOT_BYTES = 4096
+    BACKEND = 'native-shm-journal-v1'
+    MAX_SEQUENCE = 2**63 - 1
+
+    def __init__(self, root, token):
+        super().__init__(root, token)
+        self._journal_envelope = None
+        self._journal_fd = None
+        self._journal_uncertain = False
+        self._journal_uncertain_fds = set()
+        self._journal_mutex = RLock()
+        self._journal_sequence = self._journal_generation = 0
+        self._journal_phase = 'C'
+        self._recovery_only = False
+        self._journal_closed = False
+        self._journal_folder_identity = None
+        self._recovery_namespace = None
+        self._live_shm_kernel_probes = False
+
+    @property
+    def live_shm_kernel_probes(self):
+        return self._live_shm_kernel_probes
+
+    def enable_live_shm_kernel_probes(self):
+        require(not self._recovery_only and self._journal_envelope is not None
+                and self._journal_phase == 'C', 'Kernel shm probes require a live idle native journal')
+        self._confirmed_journal()
+        require(self._mount_at(self.shm) is None, 'Unknown mount before enabling native shm probes')
+        self._bare_shm()
+        self._live_shm_kernel_probes = True
+
+    def _kernel_shm_mount(self):
+        from .taskfs_identity import mount_snapshot, mount_at, require_writable_root, KernelProbeError
+        self._live_journal()
+        try:
+            row = mount_at(self.shm, mount_snapshot(), strict_absence=True)
+            if row is not None:
+                require_writable_root(row)
+                require(row['fstype'] == 'tmpfs', 'Native shm kernel mount is not tmpfs')
+            return row
+        except (KernelProbeError,OSError,ValueError,KeyError) as error:
+            raise TaskFSIdentityError('Native shared-memory kernel identity is unconfirmed') from error
+
+    def _mount_at(self, path):
+        if self._live_shm_kernel_probes and not self._recovery_only and Path(path) == self.shm:
+            return self._kernel_shm_mount()
+        return super()._mount_at(path)
+
+    def _verify_shm(self):
+        if not self._live_shm_kernel_probes or self._recovery_only:
+            return super()._verify_shm()
+        value = self._state['shm']
+        require(value is not None, 'No shared-memory receipt')
+        row = self._kernel_shm_mount()
+        require(row is not None and row['source'] == value['source'],
+                'Native shared-memory mount identity changed')
+        require(value['device'] is None or row['device'] == value['device'],
+                'Shared-memory device changed')
+        dimensions = row['dimensions']
+        require(dimensions.f_blocks * dimensions.f_frsize <= value['size_bytes']
+                and 0 < dimensions.f_files <= value['inode_limit'], 'Shared-memory dimensions exceed policy')
+        return row
+
+    @classmethod
+    def create(cls, root, **kwargs):
+        result = super().create(root, **kwargs)
+        try:
+            result._activate_journal()
+            return result
+        except BaseException as error:
+            result._poison()
+            failure = TaskFSCleanupError('Native journal activation is unconfirmed')
+            failure.arena = result
+            raise failure from error
+
+    def _poison(self):
+        self._journal_uncertain = True
+        # Best-effort durable failure evidence, never a substitute for the
+        # owner latch or a reason to claim cleanup after an I/O failure.
+        expected = self._journal_folder_identity
+        if expected is None:
+            return
+        directory = descriptor = None
+        try:
+            directory = os.open(self.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            info = os.fstat(directory)
+            if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                    and stat.S_IMODE(info.st_mode) == 0o700 and [info.st_dev,info.st_ino] == expected):
+                return  # Never leave evidence in a replaced/foreign directory.
+            descriptor = os.open(self.UNCERTAIN,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600, dir_fd=directory)
+            os.write(descriptor, b'native-journal-unconfirmed\n')
+            os.fsync(descriptor)
+            os.fsync(directory)
+        except BaseException:
+            pass
+        finally:
+            for owned in (descriptor,directory):
+                if owned is not None:
+                    try: os.close(owned)
+                    except BaseException: self._journal_uncertain_fds.add(owned)
+
+    def _live_journal(self):
+        require(not self._journal_uncertain
+                and not os.path.lexists(self.folder/self.UNCERTAIN),
+                'Native journal requires quarantine recovery')
+        if not self._recovery_only and self._journal_envelope is not None:
+            if not (os.readlink('/proc/self/ns/mnt') == self._state['namespace']
+                    == os.readlink('/proc/thread-self/ns/mnt')):
+                self._poison()
+                raise TaskFSIdentityError('Native journal namespace changed')
+        elif self._recovery_namespace is not None:
+            if not (os.readlink('/proc/self/ns/mnt') == self._recovery_namespace
+                    == os.readlink('/proc/thread-self/ns/mnt')):
+                self._poison()
+                raise TaskFSIdentityError('Native journal recovery namespace changed')
+
+    def _close_owned_fd(self, descriptor):
+        try:
+            os.close(descriptor)
+        except BaseException:
+            self._journal_uncertain_fds.add(descriptor)
+            self._poison()
+            raise
+
+    def _metadata_identity(self, descriptor):
+        info = os.fstat(descriptor)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
+                and [info.st_dev, info.st_ino] == self._journal_envelope['journal_identity']
+                and info.st_size == 2*self.SLOT_BYTES,
+                'Native journal descriptor identity changed')
+        listed = (self.folder/self.JOURNAL).lstat()
+        require((listed.st_dev, listed.st_ino) == (info.st_dev, info.st_ino)
+                and stat.S_ISREG(listed.st_mode), 'Native journal path changed')
+        folder = self.folder.lstat()
+        require([folder.st_dev, folder.st_ino] == self._journal_envelope['folder_identity'],
+                'Native journal folder changed')
+        self._folder()
+        header = os.open(self.state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            before = os.fstat(header)
+            require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid()
+                    and before.st_nlink == 1 and stat.S_IMODE(before.st_mode) == 0o600
+                    and before.st_size <= 4096, 'Native journal envelope is not private')
+            raw = os.pread(header, 4097, 0)
+            after = os.fstat(header)
+            listed = self.state_path.lstat()
+            require((before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)
+                    == (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)
+                    and (listed.st_dev,listed.st_ino) == (before.st_dev,before.st_ino)
+                    and len(raw) <= 4096 and json.loads(raw) == self._journal_envelope,
+                    'Native journal envelope changed')
+        finally:
+            self._close_owned_fd(header)
+
+    @contextmanager
+    def _journal_lock(self, descriptor, exclusive):
+        deadline = time.monotonic()+5
+        while True:
+            try:
+                fcntl.flock(descriptor, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(time.monotonic() < deadline, 'Native journal lock is unavailable')
+                time.sleep(.01)
+        try:
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+    def _envelope_digest(self):
+        return hashlib.sha256(json.dumps(self._journal_envelope,
+            sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+    def _record(self, sequence, generation, phase):
+        value = {'version': 1, 'envelope_sha256': self._envelope_digest(),
+                 'sequence': sequence, 'generation': generation, 'phase': phase, 'state': self._state}
+        body = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+        require(len(body) <= self.SLOT_BYTES-36, 'Native journal record exceeds its bound')
+        return (struct.pack('>I', len(body))+body+hashlib.sha256(body).digest()).ljust(self.SLOT_BYTES, b'\0')
+
+    def _decode(self, raw):
+        require(len(raw) == self.SLOT_BYTES, 'Native journal slot is truncated')
+        size = struct.unpack('>I', raw[:4])[0]
+        require(0 < size <= self.SLOT_BYTES-36, 'Native journal slot framing is invalid')
+        body = raw[4:4+size]
+        require(raw[4+size:36+size] == hashlib.sha256(body).digest()
+                and not any(raw[36+size:]), 'Native journal slot integrity is unconfirmed')
+        value = json.loads(body)
+        require(isinstance(value, dict) and set(value) == {'version', 'envelope_sha256', 'sequence',
+                'generation', 'phase', 'state'} and type(value['version']) is int and value['version'] == 1
+                and value['envelope_sha256'] == self._envelope_digest(), 'Native journal envelope changed')
+        require(all(type(value[key]) is int and 0 <= value[key] <= self.MAX_SEQUENCE
+                    for key in ('sequence', 'generation')) and value['phase'] in {'I', 'A', 'C'},
+                'Native journal generation is invalid')
+        state = _validated_state(value['state'], self.token)
+        baseline = self._journal_envelope['state']
+        require({k:v for k,v in state.items() if k != 'shm'} == {k:v for k,v in baseline.items() if k != 'shm'},
+                'Native journal arena geometry changed')
+        ram = state['shm']
+        require(ram is None or type(ram['size_bytes']) is int,
+                'Native journal shared-memory geometry is invalid')
+        require((value['phase'] == 'C' and ram is None)
+                or (value['phase'] == 'I' and ram is not None and ram['device'] is None)
+                or (value['phase'] == 'A' and ram is not None and type(ram['device']) is int and ram['device'] > 0),
+                'Native journal phase disagrees with its device receipt')
+        return value
+
+    def _read_records(self, descriptor):
+        self._live_journal(); self._metadata_identity(descriptor)
+        raw = os.pread(descriptor, 2*self.SLOT_BYTES, 0)
+        rows = [self._decode(raw[i*self.SLOT_BYTES:(i+1)*self.SLOT_BYTES]) for i in range(2)]
+        require(all(row['sequence'] % 2 == i for i,row in enumerate(rows)),
+                'Native journal slot order changed')
+        previous, latest = sorted(rows, key=lambda row: row['sequence'])
+        require(latest['sequence'] == previous['sequence']+1, 'Native journal sequence conflicts')
+        transition = previous['phase'], latest['phase']
+        initial = (previous['sequence'], latest['sequence'], previous['generation'], latest['generation']) == (0,1,0,0)
+        require((initial and transition == ('C','C')) or
+                (transition == ('C','I') and latest['generation'] == previous['generation']+1) or
+                (transition in {('I','A'), ('I','C'), ('A','C')}
+                 and latest['generation'] == previous['generation']), 'Native journal phase transition conflicts')
+        if transition == ('I','A'):
+            require({k:v for k,v in previous['state']['shm'].items() if k != 'device'}
+                    == {k:v for k,v in latest['state']['shm'].items() if k != 'device'},
+                    'Native journal mount geometry changed after intent')
+        self._metadata_identity(descriptor)
+        return latest
+
+    def _load_journal(self):
+        descriptor = os.open(self.folder/self.JOURNAL,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            self._metadata_identity(descriptor)
+            with self._journal_lock(descriptor, False):
+                latest = self._read_records(descriptor)
+        finally:
+            self._close_owned_fd(descriptor)
+        self._state = latest['state']
+        self._journal_sequence, self._journal_generation, self._journal_phase = (
+            latest['sequence'], latest['generation'], latest['phase'])
+
+    def _confirmed_journal(self):
+        self._live_journal()
+        if self._journal_fd is None:
+            expected = self._journal_sequence, self._journal_generation, self._journal_phase, self._state
+            self._load_journal()
+            require(expected == (self._journal_sequence,self._journal_generation,self._journal_phase,self._state),
+                    'Native journal changed outside its owner')
+            return
+        self._metadata_identity(self._journal_fd)
+        with self._journal_lock(self._journal_fd, False):
+            latest = self._read_records(self._journal_fd)
+        require((latest['sequence'],latest['generation'],latest['phase'],latest['state'])
+                == (self._journal_sequence,self._journal_generation,self._journal_phase,self._state),
+                'Native journal owner receipt changed')
+
+    @classmethod
+    def _restore(cls, original, envelope):
+        result = cls(original.registry.root, original.token)
+        try:
+            require(set(envelope) == {'version','backend','token','folder_identity','shm_identity',
+                    'journal_identity','slot_bytes','slots','state'} and envelope['backend'] == cls.BACKEND
+                    and type(envelope['version']) is int and envelope['version'] == 2
+                    and envelope['token'] == result.token and envelope['slot_bytes'] == cls.SLOT_BYTES
+                    and type(envelope['slot_bytes']) is type(envelope['slots']) is int
+                    and envelope['slots'] == 2, 'Invalid native journal envelope')
+            require(all(isinstance(envelope[key],list) and len(envelope[key]) == 2
+                    and all(type(n) is int and n >= 0 for n in envelope[key])
+                    for key in ('folder_identity','shm_identity','journal_identity')), 'Invalid native journal ownership')
+            _validated_state(envelope['state'], result.token)
+            require(envelope['state']['stage'] == 'mounted' and envelope['state']['shm'] is None,
+                    'Invalid native journal baseline')
+            require((envelope['state']['size_bytes'],envelope['state']['inode_limit'],
+                     envelope['state']['extra_reserved_bytes']) == (DEFAULT_BYTES,DEFAULT_INODES,1024**3),
+                    'Native journal cannot change the pool geometry')
+            result._journal_envelope = envelope
+            result._journal_folder_identity = envelope['folder_identity']
+            result._recovery_only = True
+            result._load_journal()
+            return result
+        except BaseException as error:
+            result._poison()
+            failure = TaskFSCleanupError('Native journal restore is unconfirmed')
+            failure.arena = result
+            raise failure from error
+
+    def _activate_journal(self):
+        require(self._state['stage'] == 'mounted' and self._state['shm'] is None,
+                'Native journal requires a fresh completed arena')
+        require((self._state['size_bytes'],self._state['inode_limit'],self._state['extra_reserved_bytes'])
+                == (DEFAULT_BYTES,DEFAULT_INODES,1024**3), 'Native journal requires the original pool geometry')
+        self._folder()
+        folder = self.folder.lstat()
+        self._journal_folder_identity = [folder.st_dev,folder.st_ino]
+        self.shm.mkdir(mode=0o700)
+        descriptor = os.open(self.folder/self.JOURNAL,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        self._journal_fd = descriptor
+        info = os.fstat(descriptor); bare = self.shm.lstat()
+        self._journal_envelope = dict(version=2, backend=self.BACKEND, token=self.token,
+            folder_identity=[folder.st_dev, folder.st_ino], shm_identity=[bare.st_dev,bare.st_ino],
+            journal_identity=[info.st_dev,info.st_ino], slot_bytes=self.SLOT_BYTES, slots=2,
+            state=json.loads(json.dumps(self._state)))
+        for sequence in (0,1):
+            self._pwrite_all(descriptor, self._record(sequence, 0, 'C'), sequence*self.SLOT_BYTES)
+        os.fsync(descriptor)
+        # Existing atomic file+directory publication is a one-time activation
+        # cost; only I/A/C use the stable journal inode afterward.
+        state = self._state
+        try:
+            self._state = self._journal_envelope
+            TaskFilesystem._write(self)
+        finally:
+            self._state = state
+        self._journal_sequence = 1
+        self._bare_shm()
+
+    @staticmethod
+    def _pwrite_all(descriptor, body, offset):
+        view = memoryview(body)
+        while view:
+            count = os.pwrite(descriptor, view, offset)
+            require(count > 0, 'Native journal write made no progress')
+            offset += count; view = view[count:]
+
+    def _write(self):
+        if self._journal_envelope is None:
+            return super()._write()
+        try:
+            self._metadata_identity(self._journal_fd)
+            with self._journal_mutex, self._journal_lock(self._journal_fd, True):
+                latest = self._read_records(self._journal_fd)
+                require(latest['sequence'] == self._journal_sequence,
+                        'Native journal writer lost ownership')
+                sequence = self._journal_sequence+1
+                require(sequence <= self.MAX_SEQUENCE, 'Native journal sequence exhausted')
+                body = self._record(sequence, self._journal_generation, self._journal_phase)
+                # Validate the proposed transition before changing either slot.
+                candidate = self._decode(body)
+                transition = latest['phase'], candidate['phase']
+                require((transition == ('C','I') and candidate['generation'] == latest['generation']+1)
+                    or (transition in {('I','A'),('I','C'),('A','C')}
+                        and candidate['generation'] == latest['generation']), 'Invalid native journal write transition')
+                if transition == ('I','A'):
+                    require({k:v for k,v in latest['state']['shm'].items() if k != 'device'}
+                            == {k:v for k,v in candidate['state']['shm'].items() if k != 'device'},
+                            'Native journal write geometry changed after intent')
+                self._pwrite_all(self._journal_fd, body, (sequence%2)*self.SLOT_BYTES)
+                os.fsync(self._journal_fd)
+                self._metadata_identity(self._journal_fd)
+                self._journal_sequence = sequence
+        except BaseException as error:
+            self._poison()
+            raise TaskFSCleanupError('Native journal write is unconfirmed') from error
+
+    def _bare_shm(self):
+        info = self.shm.lstat()
+        require(stat.S_ISDIR(info.st_mode) and not self.shm.is_symlink()
+                and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700
+                and [info.st_dev,info.st_ino] == self._journal_envelope['shm_identity']
+                and not any(self.shm.iterdir()), 'Native bare shared-memory anchor changed')
+
+    def mount_shm(self, size_bytes):
+        self._live_journal()
+        require(not self._recovery_only and self._journal_phase == 'C' and self._state['shm'] is None
+                and type(size_bytes) is int and size_bytes > 0,
+                'Native journal cannot admit this invocation')
+        try:
+            self._confirmed_journal()
+            require(self._mount_at(self.shm) is None, 'Unknown mount on idle native shared memory')
+            self._bare_shm()
+            self._journal_generation += 1; self._journal_phase = 'I'
+            self._state['shm'] = dict(size_bytes=size_bytes, inode_limit=DEFAULT_INODES,
+                source='zoj-taskfs-'+self.token+'-shm', device=None)
+            self._write()
+            _call('mount','-t','tmpfs','-o', f'rw,nodev,nosuid,size={size_bytes},nr_inodes={DEFAULT_INODES},mode=1777',
+                  self._state['shm']['source'], self.shm)
+            self._state['shm']['device'] = self.shm.stat().st_dev
+            self._verify_shm()
+            self._journal_phase = 'A'; self._write()
+        except BaseException:
+            self._poison(); raise
+
+    def _close_shm(self):
+        if self._journal_envelope is None:
+            return super()._close_shm()
+        self._live_journal()
+        try:
+            self._confirmed_journal()
+            mount = self._mount_at(self.shm)
+            if self._state['shm'] is None:
+                require(mount is None, 'Unknown mount on closed native shared memory')
+            elif mount is not None:
+                self._verify_shm()
+                _call('umount', self.shm)  # Never lazy/forced: preserve the reference barrier.
+                require(self._mount_at(self.shm) is None, 'Native shared-memory unmount is unconfirmed')
+            self._bare_shm()
+            if self._state['shm'] is not None:
+                self._state['shm'] = None; self._journal_phase = 'C'; self._write()
+        except BaseException:
+            self._poison(); raise
+
+    def _control_file(self, name):
+        return super()._control_file(name) or (self._journal_envelope is not None and name == self.JOURNAL)
+
+    def status(self, *, verified=False):
+        if verified and self._journal_envelope is not None:
+            try:
+                self._confirmed_journal()
+                if self._state['shm'] is None:
+                    require(self._mount_at(self.shm) is None, 'Unknown mount on closed native shared memory')
+                    self._bare_shm()
+            except BaseException:
+                self._poison(); raise
+        return super().status(verified=verified)
+
+    def _check_control_file(self, path, info):
+        if path.name == self.JOURNAL:
+            require([info.st_dev,info.st_ino] == self._journal_envelope['journal_identity'],
+                    'Native journal changed before final removal')
+
+    def _prepare_control_cleanup(self):
+        if self._journal_envelope is None:
+            return
+        self._confirmed_journal(); self._bare_shm()
+        require(self._journal_phase == 'C' and self._state['shm'] is None,
+                'Native journal is not durably closed')
+        if self._journal_fd is not None:
+            descriptor, self._journal_fd = self._journal_fd, None
+            try:
+                self._metadata_identity(descriptor)
+                os.fsync(descriptor)
+                os.close(descriptor)
+            except BaseException:
+                self._journal_uncertain_fds.add(descriptor); self._poison(); raise
+        self.shm.rmdir(); _sync(self.folder)
+
+    def close(self):
+        if self._journal_closed:
+            return
+        if self._journal_envelope is None:
+            if self._journal_uncertain:
+                raise TaskFSCleanupError('Native journal activation requires quarantine')
+            value = super().close()
+            self._journal_closed = True
+            return value
+        try:
+            self._live_journal()
+            if self._recovery_only and self._recovery_namespace is None:
+                self._recovery_namespace = _private_namespace()
+            if self._journal_fd is None:
+                self._journal_fd = os.open(self.folder/self.JOURNAL,
+                    os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                with self._journal_lock(self._journal_fd, False):
+                    latest = self._read_records(self._journal_fd)
+                self._state = latest['state']
+                self._journal_sequence, self._journal_generation, self._journal_phase = (
+                    latest['sequence'],latest['generation'],latest['phase'])
+            value = super().close()
+            self._journal_closed = True
+            return value
+        except BaseException as error:
+            self._poison()
+            raise TaskFSCleanupError('Native journal cleanup is unconfirmed') from error
 
 
 def recover(root):

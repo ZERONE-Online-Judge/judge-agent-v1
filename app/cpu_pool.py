@@ -24,6 +24,12 @@ class CpuPool:
         self.lock_root = Path(lock_root)
         self.lock_root.mkdir(parents=True, exist_ok=True)
 
+    def single_cpu(self, cpu):
+        """Reuse one existing box/lock mapping without rewriting Isolate config."""
+        if type(cpu) is not int or cpu not in self.cpus:
+            raise RuntimeError("Confirmation CPU is not in the original pool")
+        return CpuPool(self.base + self.cpus.index(cpu), 1, self.lock_root, cpus=[cpu])
+
     def configure_isolate(self, path):
         """Isolate enforces these masks with cgroups; taskset alone is insufficient."""
         path = Path(path)

@@ -20,7 +20,16 @@ class Settings:
     agent_version: str = AGENT_VERSION
     taskfs_bytes: int = 4 * 1024**3
     taskfs_inodes: int = 65536
+    native_taskfs_kernel_probes: bool = os.getenv("JUDGE_NATIVE_TASKFS_KERNEL_PROBES", "false").lower() == "true"
+    native_loop_query: bool = os.getenv("JUDGE_NATIVE_LOOP_QUERY", "false").lower() == "true"
+    native_pidfd_wait: bool = os.getenv("JUDGE_NATIVE_PIDFD_WAIT", "false").lower() == "true"
+    native_rolling_testcases: bool = os.getenv("JUDGE_NATIVE_ROLLING_TESTCASES", "false").lower() == "true"
+    parallel_cpu_tle_confirmation: bool = os.getenv("JUDGE_PARALLEL_CPU_TLE_CONFIRMATION", "false").lower() == "true"
     native_taskfs_reuse: bool = os.getenv("JUDGE_NATIVE_TASKFS_REUSE", "false").lower() == "true"
+    native_taskfs_shm_journal: bool = os.getenv("JUDGE_NATIVE_TASKFS_SHM_JOURNAL", "false").lower() == "true"
+    native_file_io: bool = os.getenv("JUDGE_NATIVE_FILE_IO", "false").lower() == "true"
+    native_file_io_bounded_memory: bool = os.getenv("JUDGE_NATIVE_FILE_IO_BOUNDED_MEMORY", "false").lower() == "true"
+    native_batch_reservation_fsync: bool = os.getenv("JUDGE_NATIVE_BATCH_RESERVATION_FSYNC", "false").lower() == "true"
     editor_runtime_image: str = os.getenv("JUDGE_EDITOR_RUNTIME_IMAGE", "zoj-editor-runtime:catalog-" + CATALOG_DIGEST[:24])
     editor_renderer_image: str = os.getenv("JUDGE_EDITOR_RENDERER_IMAGE", "zoj-editor-renderer:catalog-" + CATALOG_DIGEST[:24])
     poll_interval_seconds: float = float(os.getenv("JUDGE_POLL_INTERVAL_SECONDS", "1"))

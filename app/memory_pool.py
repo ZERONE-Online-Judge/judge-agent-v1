@@ -7,24 +7,64 @@ from contextlib import contextmanager
 from concurrent.futures import CancelledError
 from contextvars import ContextVar
 import fcntl
+import hashlib
+import json
 import math
 from pathlib import Path
+import sys
 import time
-from threading import Event
+from threading import Event, Lock
 
 _active_reservation = ContextVar('zoj_memory_reservation', default=None)
 _unhealthy = Event()
 _unhealthy_reason = ""
+_quarantine_lock = Lock()
 
 
 class WorkerUnhealthyError(RuntimeError):
     pass
 
 
+def _text_digest(value):
+    text = str(value)
+    # Bound hashing work and retained diagnostic bytes. Never log this text.
+    return {'str_sha256': hashlib.sha256(text[:1024].encode('utf-8', 'backslashreplace')).hexdigest(),
+            'str_truncated': len(text) > 1024}
+
+
+def _first_failure_diagnostic(reason, error):
+    causes, seen = [], set()
+    while error is not None and id(error) not in seen and len(causes) < 6:
+        seen.add(id(error))
+        name = type(error).__name__
+        name = name if len(name) <= 64 and name.isascii() and name.isidentifier() else 'UnknownError'
+        number = getattr(error, 'errno', None)
+        causes.append({'type': name, 'errno': number if type(number) is int and 0 <= number <= 4095 else None,
+                       **_text_digest(error)})
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return {'schema': 'judge-quarantine-first-failure/v1', 'reason': _text_digest(reason),
+            'causes': causes, 'cause_chain_truncated': error is not None}
+
+
 def quarantine(reason):
     global _unhealthy_reason
-    _unhealthy_reason = reason
-    _unhealthy.set()
+    with _quarantine_lock:
+        if _unhealthy.is_set():
+            return
+        _unhealthy_reason = reason
+        _unhealthy.set()  # Stop admission before any best-effort diagnostics.
+    # The handled exception is thread-local. Never infer an absent cause or
+    # retain its traceback, and never hold the health lock while formatting.
+    try:
+        body = json.dumps(_first_failure_diagnostic(reason, sys.exc_info()[1]), separators=(',', ':'))
+        if len(body) > 2048:
+            raise ValueError('diagnostic_bound')
+    except BaseException:
+        body = '{"schema":"judge-quarantine-first-failure/v1","diagnostic_unavailable":true}'
+    try:
+        print('[judge-agent] quarantine first-failure=' + body, flush=True)
+    except BaseException:
+        pass  # Diagnostic failures must not replace cleanup/cancellation.
 
 
 def check_healthy():

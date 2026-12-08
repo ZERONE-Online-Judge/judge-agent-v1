@@ -4,12 +4,15 @@ import sys
 import time
 import traceback
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from threading import Event, Thread
 
 from app.backend_client import BackendClient, BackendError
-from app.executor import FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, JudgeExecutor, cleanup_isolate_box
+from app.executor import (FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS,
+    REFERENCE_OUTPUT, REFERENCE_BATCH, REFERENCE_BATCH_CAPACITY, ReferenceBatchCapacityError,
+    JudgeExecutor, cleanup_isolate_box)
 from app.editor_executor import EditorExecutor, cleanup_editor_containers
-from app.editor_protocol import PROTOCOL
+from app.editor_protocol import PROTOCOL, BATCH_PROTOCOL
 from app.log_forwarder import LogForwarder
 from app.settings import settings
 from app.workspace_registry import WorkspaceRegistry
@@ -28,7 +31,13 @@ def cleanup_isolate_boxes() -> None:
         cleanup_isolate_box(box_id, timeout_seconds=2)
 
 
+def reference_batch_capabilities(executor):
+    return ([REFERENCE_BATCH] if executor.sandbox_mode == "isolate"
+            and settings.total_slots == 1 else [])
+
+
 def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_executor=None) -> None:
+    resources = ExitStack()
     stop_keepalive = Event()
     lease_lost = Event()
 
@@ -45,7 +54,7 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
                 raise error
 
     def keepalive() -> None:
-        interval = 3.0 if job.get("task_type") == PROTOCOL else 30.0
+        interval = 3.0 if job.get("task_type") in (PROTOCOL, BATCH_PROTOCOL) else 30.0
         while not stop_keepalive.wait(interval):
             try:
                 client.renew_lease(
@@ -58,9 +67,28 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
                     lease_lost.set()
                     stop_keepalive.set()
 
+    progress_last_sent = None
+
     def report_progress(status: str, progress_current: int | None, progress_total: int | None,
                         progress_phase: str | None = None) -> None:
+        nonlocal progress_last_sent
         check_lease()
+        # Ordinary ICPC/mock jobs have no per-case evidence to batch. Keep
+        # their counters current without one synchronous HTTP request per case.
+        # Phase changes and boundary counts still reach Core immediately.
+        if (type(progress_current) is int and type(progress_total) is int
+                and 0 <= progress_current <= progress_total
+                and progress_last_sent is not None):
+            previous_status, previous_current, previous_total, previous_phase, sent_at = (
+                progress_last_sent
+            )
+            if (status == previous_status and progress_total == previous_total
+                    and progress_phase == previous_phase and type(previous_current) is int
+                    and 0 <= previous_current <= progress_total
+                    and progress_current not in (0, 1, progress_total)
+                    and 0 <= progress_current - previous_current < 16
+                    and time.monotonic() - sent_at < .5):
+                return
         try:
             client.report_progress(
                 job_id=job["judge_job_id"],
@@ -70,6 +98,10 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
                 progress_total=progress_total,
                 progress_phase=progress_phase,
             )
+            # Failed reports must not postpone the next retry or phase update.
+            progress_last_sent = (
+                status, progress_current, progress_total, progress_phase, time.monotonic()
+            )
         except RuntimeError as error:
             print(f"[judge-agent] progress report failed for {job['judge_job_id']}: {error}")
             handle_backend_error(error)
@@ -78,7 +110,7 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
     keepalive_thread.start()
     try:
         check_lease()
-        if job.get("task_type") == PROTOCOL:
+        if job.get("task_type") in (PROTOCOL, BATCH_PROTOCOL):
             if not editor_executor:
                 raise RuntimeError("Editor executor is missing")
             value = editor_executor.execute(job, cancelled=stop_keepalive.is_set)
@@ -92,7 +124,8 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
                     if attempt == 2:
                         raise
                     time.sleep(1)
-            print(f"[judge-agent] reported Editor task {job['judge_job_id']} status={value['status']}")
+            status = "batch-completed" if job.get("task_type") == BATCH_PROTOCOL else value["status"]
+            print(f"[judge-agent] reported Editor task {job['judge_job_id']} status={status}")
             return
         pending_cases = []
         case_last_sent = time.monotonic()
@@ -110,7 +143,10 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
             except RuntimeError as error:
                 print(f"[judge-agent] testcase progress report failed: {error}")
                 handle_backend_error(error)
-        result = executor.judge(job, progress=report_progress, case_progress=report_case,
+        runner = executor
+        if "reference_output_batch" in job:
+            runner = resources.enter_context(executor.reference_batch(job, cancelled=lease_lost.is_set))
+        result = runner.judge(job, progress=report_progress, case_progress=report_case,
                                 cancelled=lease_lost.is_set)
         report = dict(
             job_id=job["judge_job_id"],
@@ -135,6 +171,17 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
                     raise
                 time.sleep(1)
         print(f"[judge-agent] reported {job['judge_job_id']} status={result.status}")
+    except ReferenceBatchCapacityError:
+        # This is an operational reference-batch admission error, never a
+        # participant verdict. Editor retries smaller groups, preserving every
+        # original per-case limit and the original singleton fallback.
+        # A sibling's later cleanup failure still takes precedence over split.
+        check_healthy()
+        check_lease()
+        client.report_result(job_id=job["judge_job_id"], lease_token=job["lease_token"],
+            final_status="system_error", compile_message=None, judge_message=REFERENCE_BATCH_CAPACITY,
+            failed_testcase_order=None, runtime_ms=None, memory_kb=None)
+        return
     except (TaskFSCapacityError, ResourceCapacityError):
         # No participant verdict: stop renewal and let Core lease expiry
         # perform its existing immutable-assignment retry.
@@ -152,7 +199,7 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
         message = str(error) if isinstance(error, BackendError) else "".join(traceback.format_exception_only(type(error), error)).strip()
         try:
             check_lease()
-            if job.get("task_type") == PROTOCOL:
+            if job.get("task_type") in (PROTOCOL, BATCH_PROTOCOL):
                 client.report_editor_result(job["judge_job_id"], job["lease_token"], error=message[-4000:])
                 print(f"[judge-agent] reported Editor task {job['judge_job_id']} failed")
                 return
@@ -171,8 +218,11 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
             print(f"[judge-agent] result report failed for {job['judge_job_id']}: {report_error}")
         raise
     finally:
-        stop_keepalive.set()
-        keepalive_thread.join(timeout=1)
+        try:
+            resources.close()
+        finally:
+            stop_keepalive.set()
+            keepalive_thread.join(timeout=1)
 
 
 def main() -> None:
@@ -204,7 +254,7 @@ def _run_main() -> None:
     while True:
         check_healthy()
         try:
-            node_id = client.register_node([*editor_executor.capabilities, FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, "judge-icpc-languages-v1", "judge-zoj-runtime-v1"],
+            node_id = client.register_node([*editor_executor.capabilities, FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, *reference_batch_capabilities(executor), "judge-icpc-languages-v1", "judge-zoj-runtime-v1"],
                                            execution_revision,
                                            [*(p["profile_id"] for p in PROFILES.values()),
                                             *(INTERNAL_PROFILE_IDS if editor_executor.capabilities else [])])

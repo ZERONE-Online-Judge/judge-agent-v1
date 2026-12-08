@@ -78,6 +78,31 @@ def filesystem_model(monkeypatch, tmp_path):
         if arena.folder.exists(): shutil.rmtree(arena.folder)
 
 
+@pytest.mark.parametrize('journal,kernel',[(False,False),(False,True),(True,False),(True,True)])
+def test_live_shm_kernel_enable_requires_both_pool_flags(tmp_path,filesystem_model,monkeypatch,journal,kernel):
+    from app import taskfs_identity
+    factory=poolmod.TaskFilesystem.create;enabled=[];events=[]
+    def create(*args,**kwargs):
+        arena=factory(*args,**kwargs)
+        def enable():enabled.append(arena);events.append('shm-kernel')
+        arena.enable_live_shm_kernel_probes=enable
+        return arena
+    monkeypatch.setattr(poolmod.TaskFilesystem,'create',create)
+    monkeypatch.setattr(poolmod.NativeJournalTaskFilesystem,'create',create)
+    selected=[]
+    def kernel_v1_create(*args,**kwargs):
+        selected.append('v1-kernel')
+        return create(*args,**kwargs)
+    monkeypatch.setattr(poolmod.NativeKernelShmTaskFilesystem,'create',kernel_v1_create)
+    def wrap(arena):events.append('outer-kernel');return arena
+    monkeypatch.setattr(taskfs_identity,'KernelVerifiedTaskFilesystem',wrap)
+    with poolmod.NativeTaskFSPool(tmp_path/'pool',shm_journal=journal,kernel_probes=kernel) as pool:
+        with pool.lease() as invocation:invocation.actor_cleanup_confirmed=True
+    assert len(enabled)==int(journal and kernel)
+    assert selected==(['v1-kernel'] if kernel and not journal else [])
+    assert events==(['shm-kernel'] if journal and kernel else [])+(['outer-kernel'] if kernel else [])
+
+
 def test_job_reuses_only_empty_fresh_invocation_dirs_and_shm(tmp_path, filesystem_model):
     created, state = filesystem_model
     outside = tmp_path/'outside'; outside.mkdir(); (outside/'secret').write_text('keep')
