@@ -230,6 +230,7 @@ def test_input_normalization_matches_exact_existing_transform(monkeypatch,chunk,
 def test_maximum_input_normalization_is_not_whole_buffered(tmp_path):
     if shutil.disk_usage(tmp_path).free < 2*f.FILE_LIMIT_BYTES: pytest.skip('Local temporary disk headroom')
     with descriptor(size=f.FILE_LIMIT_BYTES) as fd,(tmp_path/'normalized').open('w+b') as out:
+        os.fchmod(out.fileno(),0o600)
         with f.FileSnapshot(fd) as source:
             tracemalloc.start()
             try:

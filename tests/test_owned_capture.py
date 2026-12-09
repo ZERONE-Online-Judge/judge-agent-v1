@@ -365,7 +365,9 @@ def test_independent_jobs_and_attempts_are_disjoint_under_concurrency(root):
 def test_cleanup_never_deletes_foreign_entries(root, streams, tmp_path, change):
     spool = new(root); pending = copy(spool,streams)
     path = spool.directory/'stdout'; foreign = tmp_path/'foreign'; foreign.write_bytes(b'private-foreign')
-    if change == 'replace': path.unlink(); path.write_bytes(b'foreign-replacement')
+    if change == 'replace':
+        path.rename(tmp_path/'original-owned-inode')
+        path.write_bytes(b'foreign-replacement')
     elif change == 'symlink': path.unlink(); path.symlink_to(foreign)
     elif change == 'hardlink': os.link(path,tmp_path/'second-link')
     else: (spool.directory/'unknown').write_bytes(b'unknown')

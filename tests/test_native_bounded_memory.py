@@ -5,6 +5,7 @@ from dataclasses import replace
 import fcntl
 import math
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tracemalloc
@@ -293,6 +294,7 @@ def test_maximum_sparse_unicode_output_has_bounded_python_heap(harness):
 
 def test_bounded_flag_is_default_off_in_new_process():
     env={k:v for k,v in os.environ.items()if k!='JUDGE_NATIVE_FILE_IO_BOUNDED_MEMORY'}
+    env['PYTHONPATH']=str(Path(__file__).resolve().parents[1])
     result=subprocess.check_output([sys.executable,'-P','-B','-c',
         'from app.settings import settings;print(int(settings.native_file_io_bounded_memory))'],env=env)
     assert result.strip()==b'0'

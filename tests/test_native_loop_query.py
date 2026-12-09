@@ -250,6 +250,7 @@ def test_opt_in_never_falls_back_or_skips_uuid_mount_geometry(monkeypatch,fault)
 
 def test_flag_defaults_off_and_changes_fingerprint(monkeypatch):
     env={key:value for key,value in os.environ.items()if key!='JUDGE_NATIVE_LOOP_QUERY'}
+    env['PYTHONPATH']=str(ROOT)
     value=subprocess.check_output([sys.executable,'-P','-B','-c',
         'from app.settings import settings;print(int(settings.native_loop_query))'],env=env,timeout=10)
     assert value.strip()==b'0'

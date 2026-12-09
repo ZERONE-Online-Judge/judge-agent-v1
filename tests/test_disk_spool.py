@@ -1313,6 +1313,7 @@ def test_batch_flag_defaults_off_and_is_in_the_runtime_fingerprint(monkeypatch):
     import app.settings as settings_module
     import app.taskfs_flush as flush
     env = {key: value for key, value in os.environ.items() if key != 'JUDGE_NATIVE_BATCH_RESERVATION_FSYNC'}
+    env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
     value = subprocess.check_output([sys.executable, '-P', '-B', '-c',
         'from app.settings import settings;print(int(settings.native_batch_reservation_fsync))'], env=env, timeout=10)
     assert value.strip() == b'0'

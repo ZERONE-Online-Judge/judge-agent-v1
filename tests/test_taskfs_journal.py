@@ -371,6 +371,7 @@ def test_native_journal_flag_changes_fingerprint_without_file_io(monkeypatch):
 def test_journal_flag_defaults_off_in_a_fresh_process():
     import subprocess,sys
     environment={k:v for k,v in os.environ.items() if k!='JUDGE_NATIVE_TASKFS_SHM_JOURNAL'}
+    environment['PYTHONPATH']=str(Path(__file__).resolve().parents[1])
     command=[sys.executable,'-P','-B','-c','from app.settings import settings;print(int(settings.native_taskfs_shm_journal))']
     assert subprocess.check_output(command,env=environment).strip()==b'0'
     environment['JUDGE_NATIVE_TASKFS_SHM_JOURNAL']='true'
