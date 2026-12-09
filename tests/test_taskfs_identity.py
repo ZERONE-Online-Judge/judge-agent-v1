@@ -159,10 +159,13 @@ def test_strict_absence_requires_the_final_same_directory_and_FD(tmp_path,monkey
             return original(p,*args,**kwargs)
         monkeypatch.setattr(Path,'lstat',changed)
     else:
-        original=os.fstat;calls=[]
+        original=os.fstat;calls=[];pinned=path.stat()
         def changed(fd):
-            value=original(fd);calls.append(fd)
-            if len(calls)>1:return SimpleNamespace(st_dev=value.st_dev,st_ino=value.st_ino+1,st_mode=value.st_mode)
+            value=original(fd)
+            if (value.st_dev,value.st_ino)==(pinned.st_dev,pinned.st_ino):
+                calls.append(fd)
+                if len(calls)>1:
+                    return os.stat_result((value.st_mode,value.st_ino+1,*value[2:]))
             return value
         monkeypatch.setattr(os,'fstat',changed)
     with pytest.raises((kernel.KernelProbeError,OSError)):

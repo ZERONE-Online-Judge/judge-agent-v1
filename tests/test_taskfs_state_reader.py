@@ -60,11 +60,12 @@ def test_real_replace_discards_old_inode_and_reads_current_generation(tmp_path, 
         return raw
     path_reads = []
     def listed(path, *args, **kwargs):
-        if path == 'state.json' and kwargs.get('dir_fd') is not None:
+        is_state = path == 'state.json' and kwargs.get('dir_fd') is not None
+        if is_state:
             path_reads.append(True)
-        if boundary == 'path_stat' and len(path_reads) == 2:
+        if is_state and boundary == 'path_stat' and len(path_reads) == 2:
             replace_once()
-        if boundary == 'path_stat_unlinked' and len(path_reads) == 2:
+        if is_state and boundary == 'path_stat_unlinked' and len(path_reads) == 2:
             snapshot = os.dup(opens[-1][0])
             try:
                 replace_once()
