@@ -240,6 +240,17 @@ class JudgeExecutor:
             yield runner
 
     def judge(self, job: dict, progress: ProgressCallback | None = None, case_progress=None, cancelled=None) -> ExecutionResult:
+        if job.get('disk_bundle'):
+            from .prepared_io import bundle_reader
+            runner = copy.copy(self)
+            if cancelled is not None:
+                runner._cancelled = cancelled
+            with bundle_reader(runner, job) as ready:
+                clean = {**job}
+                clean.pop('disk_bundle', None)
+                if getattr(ready,'_prepared_bundle_reader',None) is not None:
+                    clean.pop('bundle_url',None)
+                return ready.judge(clean, progress, case_progress, cancelled)
         # A pool belongs to one assignment, including all parallel case
         # workers and bundle/checker reads. No account/lease survives finally.
         if os.getenv("JUDGE_OBJECT_HTTP_REUSE", "false").lower() == "true":
@@ -542,7 +553,7 @@ class JudgeExecutor:
         case_progress=None,
     ) -> ExecutionResult:
         reference = reference_output(job)
-        checker = None if reference else self._prepare_checker(job_dir, job.get("package_files") or [])
+        checker = None if reference else self._prepare_job_checker(job_dir, job)
         if isinstance(checker, ExecutionResult):
             return checker
         # Freeze the shared compiler outputs before any case directory exists.
@@ -1298,6 +1309,18 @@ class JudgeExecutor:
                 return ExecutionResult("system_error", "checker compile failed: " + self._compiler_message(compiled))
         return PreparedChecker(plan.run, checker_dir, language=language)
 
+    def _prepare_job_checker(self, job_dir, job):
+        if job.get('compiled_checker'):
+            from .prepared_io import prepared_checker
+            try:
+                return prepared_checker(self, job_dir, job)
+            except CancelledError:
+                raise
+            except Exception as error:
+                print('[judge-agent] compiled checker unavailable: '+type(error).__name__, flush=True)
+                self._remove_tree(Path(job_dir)/'checker')
+        return self._prepare_checker(job_dir, job.get('package_files') or [])
+
     def _checker_cache_key_from_storage(self, checker_storage_key: str, resource_storage_keys: list[str]) -> str:
         digest = hashlib.sha256()
         digest.update(CATALOG_DIGEST.encode())
@@ -1536,6 +1559,12 @@ class JudgeExecutor:
         )
 
     def _open_object_url(self, url: str, *, timeout: float, max_bytes: int):
+        prepared = getattr(self, '_prepared_bundle_reader', None)
+        if prepared is not None:
+            from .prepared_protocol import artifact_hash
+            checksum = artifact_hash(url)
+            if checksum in prepared.sizes:
+                return prepared.open(checksum, max_bytes, self._check_cancelled)
         target = self._absolute_url(url)
         pool = getattr(self, "_object_http_pool", None)
         # Local-file fixtures and explicit proxy installations retain their

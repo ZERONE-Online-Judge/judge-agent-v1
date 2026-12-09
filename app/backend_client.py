@@ -224,3 +224,26 @@ class BackendClient:
             raise _http_failure(exc, lease_token) from None
         except (URLError, TimeoutError, socket.timeout) as exc:
             raise _unavailable() from None
+
+    def report_checker_build(self, job_id, lease_token, *, archive=None, error=None):
+        body = archive.open('rb') if archive is not None else None
+        try:
+            request = Request(self.base_url+f'/internal/judge/checker-builds/{job_id}/result',
+                data=body if body is not None else json.dumps({'error': str(error)[-2048:]}).encode(), method='POST',
+                headers={'Content-Type': 'application/zip' if archive else 'application/json',
+                         **({'Content-Length': str(archive.stat().st_size)} if archive else {}),
+                         'X-Judge-Node-Credential': base64.urlsafe_b64encode(settings.node_secret.encode()).decode(),
+                         'X-Judge-Lease': lease_token})
+            with urlopen(request, timeout=240) as response:
+                return json.loads(response.read(65536))
+        except HTTPError as exc:
+            raise _http_failure(exc, lease_token) from None
+        except (URLError, TimeoutError, socket.timeout) as exc:
+            raise _unavailable() from None
+        finally:
+            if body is not None:
+                body.close()
+
+    def report_prepared_bundle(self, job_id, lease_token, ready):
+        return self._request('POST', f'/internal/judge/prepared-bundles/{job_id}/result',
+            {'node_secret': settings.node_secret, 'lease_token': lease_token, 'ready': bool(ready)})

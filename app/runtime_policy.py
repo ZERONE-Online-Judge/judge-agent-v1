@@ -58,6 +58,8 @@ def runtime_fingerprint():
     root = Path(__file__).parent
     sources = {name: hashlib.sha256((root/name).read_bytes()).hexdigest()
                for name in ("executor.py", "native_file_io.py", "owned_capture.py", "output_files.py", "case_file_text.py", "file_failure_text.py", "checker_file_staging.py", "snapshot_lease.py", "disk_spool.py", "object_http.py", "process_wait.py", "taskfs_identity.py", "taskfs.py", "taskfs_native.py", "native_taskfs_pool.py", "taskfs_flush.py", "taskfs_flush.c", "taskfs_docker.py", "checker_cache.py", "memory_pool.py", "workspace_registry.py", "cpu_pool.py", "main.py", "zip_safety.py", "runtime_policy.py", "editor_executor.py", "settings.py", "version.py", "go_cache_prog.py", "judge_catalog.py", "editor_protocol.py") if (root/name).is_file()}
+    sources.update({name: hashlib.sha256((root/name).read_bytes()).hexdigest()
+                    for name in ('prepared_protocol.py', 'prepared_checker.py', 'prepared_io.py') if (root/name).is_file()})
     from .settings import settings
     from .version import AGENT_VERSION
     taskfs_policy = {"mapping_version": "native-taskfs-alias-v1", "disk_bytes": 4*1024**3,

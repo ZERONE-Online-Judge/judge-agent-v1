@@ -28,7 +28,7 @@ class CheckerCache:
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def prune(self, now=None):
+    def prune(self, now=None, *, reserve_bytes=0):
         now = time.time() if now is None else now
         with (self.root/'.gc.lock').open('a+b') as lock:
             try:
@@ -55,7 +55,7 @@ class CheckerCache:
                     continue
             count, size = len(candidates), sum(row[1] for row in candidates)
             for last_used, entry_size, folder in sorted(candidates):
-                if now - last_used < self.idle_seconds and count <= self.max_entries and size <= self.max_bytes:
+                if now - last_used < self.idle_seconds and count <= self.max_entries and size + reserve_bytes <= self.max_bytes:
                     continue
                 with (folder/'.compile.lock').open('a+b') as entry_lock:
                     try:

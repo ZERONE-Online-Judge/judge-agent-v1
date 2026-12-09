@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from threading import Event, Thread
 
 from app.backend_client import BackendClient, BackendError
+from app.prepared_protocol import CHECKER_PROTOCOL, BUNDLE_PROTOCOL
 from app.executor import (FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS,
     REFERENCE_OUTPUT, REFERENCE_BATCH, REFERENCE_BATCH_CAPACITY, ReferenceBatchCapacityError,
     JudgeExecutor, cleanup_isolate_box)
@@ -110,6 +111,33 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
     keepalive_thread.start()
     try:
         check_lease()
+        if job.get('task_type') == CHECKER_PROTOCOL:
+            from app.prepared_checker import build, CheckerBuildError
+            runner = __import__('copy').copy(executor)
+            runner._cancelled = lease_lost.is_set
+            try:
+                with build(runner, job) as archive:
+                    for attempt in range(3):
+                        check_lease()
+                        try:
+                            client.report_checker_build(job['judge_job_id'], job['lease_token'], archive=archive)
+                            break
+                        except RuntimeError as error:
+                            handle_backend_error(error)
+                            if attempt == 2:
+                                raise
+                            time.sleep(1)
+            except CheckerBuildError as error:
+                client.report_checker_build(job['judge_job_id'], job['lease_token'], error=str(error))
+            return
+        if job.get('task_type') == BUNDLE_PROTOCOL:
+            from app.prepared_io import bundle_reader
+            runner = __import__('copy').copy(executor)
+            runner._cancelled = lease_lost.is_set
+            with bundle_reader(runner, job) as ready:
+                value = getattr(ready, '_prepared_bundle_reader', None) is not None
+                client.report_prepared_bundle(job['judge_job_id'], job['lease_token'], value)
+            return
         if job.get("task_type") in (PROTOCOL, BATCH_PROTOCOL):
             if not editor_executor:
                 raise RuntimeError("Editor executor is missing")
@@ -199,6 +227,12 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
         message = str(error) if isinstance(error, BackendError) else "".join(traceback.format_exception_only(type(error), error)).strip()
         try:
             check_lease()
+            if job.get('task_type') == CHECKER_PROTOCOL:
+                client.report_checker_build(job['judge_job_id'],job['lease_token'],error=message[-2048:])
+                return
+            if job.get('task_type') == BUNDLE_PROTOCOL:
+                client.report_prepared_bundle(job['judge_job_id'],job['lease_token'],False)
+                return
             if job.get("task_type") in (PROTOCOL, BATCH_PROTOCOL):
                 client.report_editor_result(job["judge_job_id"], job["lease_token"], error=message[-4000:])
                 print(f"[judge-agent] reported Editor task {job['judge_job_id']} failed")
@@ -254,7 +288,7 @@ def _run_main() -> None:
     while True:
         check_healthy()
         try:
-            node_id = client.register_node([*editor_executor.capabilities, FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, *reference_batch_capabilities(executor), "judge-icpc-languages-v1", "judge-zoj-runtime-v1"],
+            node_id = client.register_node([*editor_executor.capabilities, FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, *reference_batch_capabilities(executor), CHECKER_PROTOCOL, BUNDLE_PROTOCOL, "judge-icpc-languages-v1", "judge-zoj-runtime-v1"],
                                            execution_revision,
                                            [*(p["profile_id"] for p in PROFILES.values()),
                                             *(INTERNAL_PROFILE_IDS if editor_executor.capabilities else [])])
