@@ -83,6 +83,42 @@ def test_only_enabled_parallel_cpu_timeouts_extend_existing_predicate(tmp_path, 
                                                     worker_count=workers)
 
 
+@pytest.mark.parametrize("limit,cpu,expected", [
+    (1., 1., True), (1., 1.001, True), (1., 1.089999, True), (1., 1.09, True),
+    (1., 1.090001, False), (1., 1.4, False), (1., 10., False),
+    (.3, .39, True), (.3, .390001, False),
+    (5., 5.09, True), (5., 5.091, False),
+])
+def test_cpu_confirmation_only_rechecks_within_90ms_of_applied_limit(tmp_path, monkeypatch, limit, cpu, expected):
+    value = executor(tmp_path, monkeypatch)
+    initial = result(status="time_limit_exceeded", runtime=999999,
+                     timing=ExecutionTiming(cpu, 50., limit, 60., "cpu", status="TO"))
+    assert value._needs_timeout_confirmation(initial, worker_count=2) is expected
+    assert initial.result.status == "time_limit_exceeded"
+
+
+@pytest.mark.parametrize("rolling", [False, True])
+@pytest.mark.parametrize("collect", [False, True])
+def test_clear_cpu_tle_is_final_without_a_second_invocation(tmp_path, monkeypatch, rolling, collect):
+    value = executor(tmp_path, monkeypatch, rolling=rolling)
+    calls, phases = Counter(), []
+    def execute(*args):
+        order = args[3]["display_order"]
+        calls[order] += 1
+        return (result(order, "time_limit_exceeded", timing=evidence(cpu=1.1), runtime=1100)
+                if order == 1 else result(order))
+    monkeypatch.setattr(value, "_run_single_testcase", execute)
+    def progress(*args, **kwargs):
+        phases.append(kwargs.get("progress_phase"))
+    final = run(value, tmp_path, collect=collect, progress=progress)
+    assert final.status == "time_limit_exceeded" and final.runtime_ms == 1100
+    assert calls[1] == 1 and "tle_confirmation" not in phases
+    if collect:
+        assert len(final.testcase_results) == 4
+        assert final.testcase_results[0]["attempts"] == 1
+        assert "initial_attempt" not in final.testcase_results[0]
+
+
 def test_narrow_pool_reuses_original_box_lock_and_does_not_reconfigure(tmp_path):
     pool = CpuPool(100, 2, tmp_path / "locks", cpus=[0, 1, 2])
     config = tmp_path / "isolate"

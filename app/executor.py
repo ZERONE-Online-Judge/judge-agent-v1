@@ -78,6 +78,7 @@ _sigxfsz = getattr(signal, "SIGXFSZ", None)
 FULL_VERIFICATION = "editor-judge-full-v1"
 ZOJ_FULL_VERIFICATION = "zoj-judge-full-v1"
 ZOJ_SUBTASKS = "zoj-judge-subtasks-v1"
+CPU_TLE_CONFIRMATION_WINDOW_SECONDS = 0.090
 REFERENCE_OUTPUT = "editor-reference-output-v1"
 REFERENCE_BATCH = "editor-reference-batch-v1"
 REFERENCE_BATCH_CAPACITY = "reference_batch_capacity_unavailable"
@@ -868,9 +869,19 @@ class JudgeExecutor:
         if result.attempts >= 2:
             return False
         if result.result.status == "time_limit_exceeded":
-            return (not self._has_timeout_evidence(result, "cpu")
-                    or (self.sandbox_mode == "isolate" and worker_count > 1
-                        and getattr(settings, "parallel_cpu_tle_confirmation", False)))
+            if not self._has_timeout_evidence(result, "cpu"):
+                # Missing CPU evidence and wall/watchdog failures still need
+                # the existing recovery path; they cannot prove a clear CPU TLE.
+                return True
+            if not (self.sandbox_mode == "isolate" and worker_count > 1
+                    and getattr(settings, "parallel_cpu_tle_confirmation", False)):
+                return False
+            timing = result.timing
+            boundary = timing.cpu_limit_seconds + CPU_TLE_CONFIRMATION_WINDOW_SECONDS
+            # The window controls reruns, never the actual CPU time limit.
+            # Keep an exact 90 ms boundary despite binary float arithmetic.
+            return (timing.cpu_seconds <= boundary
+                    or math.isclose(timing.cpu_seconds, boundary, rel_tol=0, abs_tol=1e-12))
         return (result.result.status == "system_error" and result.timing is not None
                 and result.timing.timeout_origin in {"unknown", "watchdog"})
 
