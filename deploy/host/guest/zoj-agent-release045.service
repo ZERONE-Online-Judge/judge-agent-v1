@@ -1,0 +1,15 @@
+[Unit]
+Description=Activate the reviewed ZOJ eight-thread guest deployment
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+ConditionPathExists=!/var/lib/zoj-agent-release-0.4.5
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/zoj-agent-release045.py
+RemainAfterExit=yes
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+{
+  "hostname": "pve03",
+  "cpu_model_contains": "Intel(R) Xeon(R) CPU E5-2698 v4",
+  "online_cpus": "0-79",
+  "frequency_khz": 2200000,
+  "guest_vcpus": 8,
+  "guest_cores": 4,
+  "guest_threads_per_core": 2,
+  "guest_memory_mib": 14336,
+  "container_cpuset": "0,2,4,6",
+  "container_cpu_quota": 4,
+  "testcase_cpus": [2, 4, 6],
+  "testcase_parallelism": 3,
+  "vm_first_cores": {
+    "111": 4, "112": 8, "113": 12, "114": 16,
+    "115": 24, "116": 28, "132": 32, "133": 36
+  }
+}

@@ -1,5 +1,8 @@
 # Calibrated judge host profile
 
+The current eight-VM deployment is documented in [PVE03.md](PVE03.md).
+The AMD configuration and measurements below describe the previous host.
+
 This profile is specific to `pve01`, dual AMD EPYC 7452, 128 logical CPUs and
 12 judge VMs. It replaces the Intel-specific frequency service after the
 December 2026 host replacement. Other hosts/layouts are rejected before writes.

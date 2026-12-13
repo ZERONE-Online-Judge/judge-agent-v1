@@ -125,8 +125,12 @@ def test_blob_tampering_and_unknown_archive_member_are_not_hidden():
     with pytest.raises(ValueError):protocol.batch_index(BytesIO(target.getvalue()))
 
 
-def test_four_children_overlap_on_distinct_cpus_and_decode_only_after_memory(monkeypatch,tmp_path):
+@pytest.mark.parametrize('allowed', [{0,1,2,3}, {0,2,4,6}])
+def test_four_children_overlap_on_distinct_cpus_and_decode_only_after_memory(monkeypatch,tmp_path,allowed):
     instance,job=setup(monkeypatch,tmp_path,batch());barrier=Barrier(4);observed=[];guard=Lock();original=editor_executor.unpack
+    monkeypatch.setattr(editor_executor.os,'sched_getaffinity',lambda _:allowed)
+    pool=SimpleNamespace(cpus=sorted(allowed)[1:],base=100,lock_root=tmp_path/'cpus')
+    monkeypatch.setattr(editor_executor,'production_pool',lambda *_:pool)
     def decode(raw):
         assert _active_reservation.get()is not None
         return original(raw)
@@ -138,7 +142,7 @@ def test_four_children_overlap_on_distinct_cpus_and_decode_only_after_memory(mon
         return result(int(payload['config']['command'][1]))
     monkeypatch.setattr(instance,'_run_payload',run)
     baseline=len(list(Path('/proc/self/fd').iterdir()));out=instance.execute(job)
-    assert set(observed)=={0,1,2,3}and len(observed)==4
+    assert set(observed)==allowed and len(observed)==4
     assert [x['result']['cpu_ms']for x in out['items']]==[1,2,3,4]
     assert len(list(Path('/proc/self/fd').iterdir()))==baseline
 

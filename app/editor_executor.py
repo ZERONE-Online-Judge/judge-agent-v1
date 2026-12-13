@@ -159,7 +159,7 @@ class EditorExecutor:
         """
         allowed = os.sched_getaffinity(0)
         choices = [(cpu, pool.lock_root / ("box-" + str(pool.base + pool.cpus.index(cpu)) + ".lock"))
-                   for cpu in pool.cpus if cpu in allowed and 0 <= cpu <= 3]
+                   for cpu in pool.cpus if cpu in allowed and cpu >= 0]
         if 0 in allowed and 0 not in pool.cpus:
             choices.append((0, pool.lock_root / "editor-tool-control-cpu-0.lock"))
         if not choices:
