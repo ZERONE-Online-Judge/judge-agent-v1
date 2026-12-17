@@ -9,6 +9,7 @@ from threading import Event, Thread
 
 from app.backend_client import BackendClient, BackendError
 from app.prepared_protocol import CHECKER_PROTOCOL, BUNDLE_PROTOCOL
+from app import interactive
 from app.executor import (FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS,
     REFERENCE_OUTPUT, REFERENCE_BATCH, REFERENCE_BATCH_CAPACITY, ReferenceBatchCapacityError,
     JudgeExecutor, cleanup_isolate_box)
@@ -288,7 +289,7 @@ def _run_main() -> None:
     while True:
         check_healthy()
         try:
-            node_id = client.register_node([*editor_executor.capabilities, FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, *reference_batch_capabilities(executor), CHECKER_PROTOCOL, BUNDLE_PROTOCOL, "judge-icpc-languages-v1", "judge-zoj-runtime-v1"],
+            node_id = client.register_node([*editor_executor.capabilities, FULL_VERIFICATION, ZOJ_FULL_VERIFICATION, ZOJ_SUBTASKS, REFERENCE_OUTPUT, *([interactive.PROTOCOL] if interactive.supported(executor) else []), *reference_batch_capabilities(executor), CHECKER_PROTOCOL, BUNDLE_PROTOCOL, "judge-icpc-languages-v1", "judge-zoj-runtime-v1"],
                                            execution_revision,
                                            [*(p["profile_id"] for p in PROFILES.values()),
                                             *(INTERNAL_PROFILE_IDS if editor_executor.capabilities else [])])

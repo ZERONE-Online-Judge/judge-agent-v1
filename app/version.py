@@ -1,3 +1,3 @@
 """The single release version advertised by this judge agent."""
 
-AGENT_VERSION = "0.4.5"
+AGENT_VERSION = "0.5.0"

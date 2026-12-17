@@ -29,6 +29,7 @@ from collections.abc import Callable
 
 from app.settings import DEFAULT_OUTPUT_LIMIT_BYTES, settings
 from app.cpu_pool import production_pool
+from app import interactive
 from app.checker_cache import CheckerCache
 from app.memory_pool import (MemoryPool, physical_budget_mib, check_healthy,
     quarantine, WorkerUnhealthyError, ResourceCapacityError)
@@ -440,7 +441,7 @@ class JudgeExecutor:
             for key in ("asset_id", "original_filename", "sha256", "version", "version_hash"):
                 if asset.get(key) is not None and item.get(key) != asset[key]:
                     raise ValueError("optional bundle asset reference differs")
-            if asset["role"] == "checker":
+            if asset["role"] in {"checker", "interactor"}:
                 for value in (asset, item):
                     language = value.get("source_language")
                     if not language or value.get("runtime_profile_id") != runtime_profile_id(language):
@@ -534,13 +535,17 @@ class JudgeExecutor:
         runner = copy.copy(self)
         cpu_arenas = len(self.cpu_pool.cpus) if getattr(self, "cpu_pool", None) is not None else 2
         with NativeTaskFSPool(self.work_root / ".taskfs",
-                             max_arenas=min(3, self.testcase_parallelism, max(1, len(testcases)), max(1, cpu_arenas)),
+                             max_arenas=2 if self._interactors(job) else min(3, self.testcase_parallelism, max(1, len(testcases)), max(1, cpu_arenas)),
                              kernel_probes=getattr(settings, "native_taskfs_kernel_probes", False),
                              shm_journal=getattr(settings, "native_taskfs_shm_journal", False),
                              cancelled=getattr(self, "_cancelled", None)) as pool:
             runner._native_taskfs_pool = pool
             return runner._run_testcases_impl(command, job_dir, job, testcases, source_hash,
                                              progress, case_progress)
+
+    @staticmethod
+    def _interactors(job):
+        return [item for item in job.get("package_files") or [] if item.get("role") == "interactor"]
 
     def _run_testcases_impl(
         self,
@@ -553,6 +558,19 @@ class JudgeExecutor:
         case_progress=None,
     ) -> ExecutionResult:
         reference = reference_output(job)
+        actors = self._interactors(job)
+        if actors:
+            files = job["package_files"]
+            if (len(actors) != 1 or reference or not interactive.supported(self)
+                    or sum(item.get("role") == "checker" for item in files) != 1):
+                return ExecutionResult("system_error", "invalid interactive assignment or unsupported agent")
+            resources = [item for item in files if item.get("role") == "package-resource"]
+            # Private sibling of the checker and NOT a submission artifact.
+            actor = self._prepare_checker(job_dir / ".interactor", [
+                *resources, {**actors[0], "role": "checker"}])
+            if isinstance(actor, ExecutionResult):
+                return actor
+            job = {**job, "_interactor": actor}
         checker = None if reference else self._prepare_job_checker(job_dir, job)
         if isinstance(checker, ExecutionResult):
             return checker
@@ -621,7 +639,9 @@ class JudgeExecutor:
         job_id = str(job.get("judge_job_id") or "-")
         max_runtime_ms: int | None = None
         max_memory_kb: int | None = None
-        worker_count = min(self.testcase_parallelism, total)
+        # One pair uses two private arenas and CPU leases. Do not split
+        # those resources between partially started conversations.
+        worker_count = 1 if actors else min(self.testcase_parallelism, total)
         sandbox_container_id: str | None = None
         print(
             f"[judge-agent] job={job_id} stage=testcases:start total={total} workers={worker_count}",
@@ -950,14 +970,15 @@ class JudgeExecutor:
         cleanup_workspace = True
         try:
             participant_mb = self._testcase_memory_limit_mb(job, testcase)
-            # The checker executes after the submission, never concurrently.
             process_mb = max(participant_mb, settings.sandbox_memory_mb if checker else 0)
+            if job.get("_interactor"):
+                process_mb = participant_mb + settings.sandbox_memory_mb
             # Inspect URL-backed data through bounded disk spools before
             # reserving decode/child memory. A four-byte testcase must not be
             # charged as two unknown128MiB Unicode files.
             input_cost = self._spool_case_text(job_dir, testcase, "input")
             expected_cost = self._spool_case_text(job_dir, testcase, "output")
-            native_eligible = native_file_eligible(self,job,checker,getattr(settings,'native_file_io',False),job_dir=job_dir)
+            native_eligible = not job.get("_interactor") and native_file_eligible(self,job,checker,getattr(settings,'native_file_io',False),job_dir=job_dir)
             capture_limit = getattr(self,'output_capture_limit_bytes',MAX_CASE_OUTPUT_BYTES)
             if (getattr(settings,'native_file_io_bounded_memory',False) and native_eligible
                     and type(self.output_limit_bytes) is int and self.output_limit_bytes==DEFAULT_OUTPUT_LIMIT_BYTES
@@ -1142,17 +1163,23 @@ class JudgeExecutor:
                 runner = copy.copy(self)
                 runner.output_limit_bytes = min(self.output_limit_bytes, MAX_REFERENCE_OUTPUT_BYTES)
                 runner.output_capture_limit_bytes = MAX_REFERENCE_OUTPUT_BYTES
-            completed = runner._run_command(
-                case_command,
-                case_dir,
-                timeout_seconds=self._testcase_time_limit_seconds(job, testcase),
-                stdin=normalized_input,
-                sandbox_container_id=sandbox_container_id,
-                sandbox_mount_root=case_dir if self.sandbox_mode == "isolate" else None,
-                memory_limit_mb=self._testcase_memory_limit_mb(job, testcase),
-                environment=execution_environment(job["submission"]["language"], case_dir),
-                **({'native_files':native_files} if native_files is not None else {}),
-            )
+            if job.get("_interactor"):
+                dialogue = interactive.Dialogue(runner, job["_interactor"], normalized_input,
+                                                 expected_text, self._testcase_time_limit_seconds(job, testcase))
+                completed = dialogue.run(case_command, case_dir, self._testcase_memory_limit_mb(job, testcase),
+                                         execution_environment(job["submission"]["language"], case_dir))
+            else:
+                completed = runner._run_command(
+                    case_command,
+                    case_dir,
+                    timeout_seconds=self._testcase_time_limit_seconds(job, testcase),
+                    stdin=normalized_input,
+                    sandbox_container_id=sandbox_container_id,
+                    sandbox_mount_root=case_dir if self.sandbox_mode == "isolate" else None,
+                    memory_limit_mb=self._testcase_memory_limit_mb(job, testcase),
+                    environment=execution_environment(job["submission"]["language"], case_dir),
+                    **({'native_files':native_files} if native_files is not None else {}),
+                )
             if (prepared_native is not None and not getattr(completed,'native_file_io',False)
                     and not getattr(completed,'execution_error',None)):
                 native_files.unhealthy('bounded_native_completion_unconfirmed')
@@ -1191,6 +1218,9 @@ class JudgeExecutor:
 
         if getattr(completed, "execution_error", None):
             return outcome(self._execution_result("system_error", completed.execution_error, order, runtime_ms=runtime_ms, memory_kb=memory_kb))
+        if getattr(completed, "interactor_rejected", False):
+            return outcome(self._execution_result("wrong_answer", f"interactor rejected testcase {order}",
+                                                  order, runtime_ms=runtime_ms, memory_kb=memory_kb))
         program_exit_124 = (timing is not None and timing.source == "isolate"
                             and timing.status in {"OK", "RE"} and timing.timeout_origin is None)
         if completed.returncode == 124 and not program_exit_124:
@@ -1206,6 +1236,8 @@ class JudgeExecutor:
                 return outcome(self._execution_result("memory_limit_exceeded", f"memory limit exceeded on testcase {order}", order, runtime_ms=runtime_ms, memory_kb=memory_kb))
             detail = (file_failure.runtime_error_tail if file_failure is not None
                       else (completed.stderr or completed.stdout)[-4000:])
+            if job.get("_interactor"):
+                detail = "interactive program exited abnormally"
             return outcome(self._execution_result("runtime_error", detail, order, runtime_ms=runtime_ms, memory_kb=memory_kb))
         if reference_output(job):
             return outcome(self._execution_result("accepted", None, runtime_ms=runtime_ms, memory_kb=memory_kb))
@@ -1227,7 +1259,8 @@ class JudgeExecutor:
                 **({'native_files':native_files} if checker_runner==self._run_checker_file else {}),
             )
             if checker_result:
-                return outcome(self._execution_result(checker_result.status, checker_result.message, checker_result.failed_testcase_order, runtime_ms=runtime_ms, memory_kb=memory_kb))
+                message = "interactive transcript rejected" if job.get("_interactor") else checker_result.message
+                return outcome(self._execution_result(checker_result.status, message, checker_result.failed_testcase_order, runtime_ms=runtime_ms, memory_kb=memory_kb))
             return outcome(self._execution_result("accepted", None, runtime_ms=runtime_ms, memory_kb=memory_kb))
         actual_snippet = None
         if native_files is not None and getattr(completed,'native_file_io',False):
@@ -1972,7 +2005,7 @@ class JudgeExecutor:
             os.fchmod(stdout_file.fileno(), 0o666)
             os.fchmod(stderr_file.fileno(), 0o666)
             effective_command = self._command_with_runtime_limits(command, memory_limit_mb)
-            wall_time_seconds = self._isolate_wall_time_seconds(timeout_seconds)
+            wall_time_seconds = getattr(self, "_dialogue_wall", self._isolate_wall_time_seconds(timeout_seconds))
             run_command = [
                 "/usr/bin/isolate",
                 "--cg",
@@ -2002,14 +2035,18 @@ class JudgeExecutor:
                 "--",
                 *effective_command,
             ]
-            isolated = self._run_interruptible_isolate(
-                run_command,
-                stdin=stdin_file,
-                stdout=stdout_file,
-                stderr=stderr_file,
-                timeout=wall_time_seconds + 5,
-                check=False,
-            )
+            launch = getattr(self, "_launch_dialogue", None)
+            if launch is not None:
+                launch(run_command, stderr_file, stdout_file, arena.work, wall_time_seconds)
+            else:
+                self._run_interruptible_isolate(
+                    run_command,
+                    stdin=stdin_file,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    timeout=wall_time_seconds + 5,
+                    check=False,
+                )
             meta = self._read_isolate_meta(meta_path)
             if (not meta or self._nonnegative_seconds(meta.get("time")) is None
                     or meta.get("status") not in {None, "OK", "RE", "TO", "SG"}):

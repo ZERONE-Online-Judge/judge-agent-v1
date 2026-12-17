@@ -1,5 +1,5 @@
 """Bound concurrent ZOJ work to distinct guest CPUs and Isolate box IDs."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from concurrent.futures import CancelledError
 import fcntl
 import os
@@ -48,6 +48,30 @@ class CpuPool:
                 temporary.write_text(after)
                 temporary.chmod(path.stat().st_mode & 0o777)
                 temporary.replace(path)
+
+    @contextmanager
+    def pair(self, cancelled=None):
+        """Never wait for the second actor while retaining a partial lease."""
+        if len(self.cpus) < 2:
+            raise RuntimeError("Two independent Isolate boxes required")
+        while True:
+            check_healthy()
+            if cancelled is not None and cancelled():
+                raise CancelledError("Interactive CPU lease cancelled")
+            with ExitStack() as stack:
+                pair = []
+                for index, cpu in enumerate(self.cpus):
+                    box = self.base + index
+                    lock = stack.enter_context((self.lock_root / f"box-{box}.lock").open("a"))
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    pair.append((box, cpu))
+                    if len(pair) == 2:
+                        yield pair
+                        return
+            time.sleep(.02)
 
     @contextmanager
     def lease(self, cancelled=None):
