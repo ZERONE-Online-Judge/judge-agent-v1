@@ -305,7 +305,7 @@ class NativeCaseFiles:
         except Exception as error:
             self.unhealthy('native_file_io_compare_unconfirmed',error)
 
-    def failure_summary(self, completed):
+    def failure_summary(self, completed, *, console_limit=0):
         if self.capture is None:
             self.unhealthy('native_file_io_capture_missing')
         try:
@@ -314,7 +314,7 @@ class NativeCaseFiles:
                     return scan_failure_files(stdout,stderr,command=completed.args,
                         returncode=completed.returncode,
                         isolate_oom_killed=getattr(completed,'isolate_oom_killed',None),
-                        fallback_stderr=completed.stderr or '',cancelled=self.cancelled)
+                        fallback_stderr=completed.stderr or '',cancelled=self.cancelled, console_limit=console_limit)
         except CancelledError:
             raise
         except Exception as error:

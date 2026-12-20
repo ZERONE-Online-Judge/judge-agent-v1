@@ -144,3 +144,10 @@ def test_cancel_and_mutation_do_not_return_a_partial_classification(monkeypatch)
         monkeypatch.setattr(err, 'read_at', read)
         with pytest.raises(SnapshotError):
             failures.scan_failure_files(out, err, command=['java'], returncode=1)
+
+
+def test_console_keeps_prefix_and_still_scans_entire_stream_for_memory_errors():
+    with snapshots(b'output', b'first line\n' + b'x'*40000 + b'java.lang.OutOfMemoryError') as (out, err, _):
+        result = failures.scan_failure_files(out, err, command=['java'], returncode=1, console_limit=20000)
+        assert result.memory_limit_result
+        assert result.runtime_error_tail == 'first line\n' + 'x'*19989

@@ -65,8 +65,8 @@ class _MemoryErrorLine:
 
 
 def scan_failure_files(stdout, stderr, *, command, returncode,
-                       isolate_oom_killed=None, fallback_stderr='', cancelled=None):
-    """Return existing MLE classification and raw 4000-character RE tail.
+                       isolate_oom_killed=None, fallback_stderr='', cancelled=None, console_limit=0):
+    """Classify MLE and keep the normal RE tail or a sample console prefix.
 
     Caller owns immutable snapshots until this call completes. Actual output
     keeps its BOM, CRLF, invalid-byte surrogates and every original character.
@@ -109,7 +109,11 @@ def scan_failure_files(stdout, stderr, *, command, returncode,
         stack.enter_context(stderr.operation())
         check_cancelled()
         for text in stderr_chunks():
-            stderr_tail = (stderr_tail + text)[-4000:]
+            if console_limit:
+                if len(stderr_tail) < console_limit:
+                    stderr_tail += text[:console_limit - len(stderr_tail)]
+            else:
+                stderr_tail = (stderr_tail + text)[-4000:]
             contains.feed(text)
             if executable in _PYTHON:
                 python_line.feed(text)
@@ -129,4 +133,4 @@ def scan_failure_files(stdout, stderr, *, command, returncode,
         memory = contains.found
     else:
         memory = False
-    return FileFailureSummary(memory, stderr_tail or stdout_tail)
+    return FileFailureSummary(memory, stderr_tail if console_limit else stderr_tail or stdout_tail)

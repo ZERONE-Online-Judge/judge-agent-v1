@@ -86,6 +86,24 @@ REFERENCE_BATCH_CAPACITY = "reference_batch_capacity_unavailable"
 MAX_REFERENCE_OUTPUT_BYTES = DEFAULT_OUTPUT_LIMIT_BYTES
 MAX_CASE_OUTPUT_BYTES = 256 * 1024
 MAX_RUN_OUTPUT_BYTES = 16 * 1024 * 1024
+# Keep the beginning, including the source line and caret, even for a cascade
+# of diagnostics. Bound the entire sample run independently of judged output.
+SAMPLE_CONSOLE_BYTES = 1024 * 1024
+SAMPLE_TRUNCATED = "\n[콘솔 출력 한도 초과로 이후 내용을 생략했습니다.]"
+
+
+def sample_console(job):
+    submission = job.get("submission", {})
+    return (job.get("collect_all_results") is True
+            and submission.get("submission_kind") == "operator_test"
+            and str(submission.get("submission_id", "")).startswith("sample-"))
+
+
+def console_prefix(text, limit):
+    raw = text[:limit + 1].encode("utf-8", "replace")
+    if len(raw) > limit:
+        return raw[:limit].decode("utf-8", "ignore") + SAMPLE_TRUNCATED
+    return text
 # Include source/host/checker files and both inner ext4/backing page caches;
 # bounded Python chunks/previews have a separate conservative allowance.
 # This is an admission estimate, never a promise that old clean cache vanished.
@@ -278,6 +296,9 @@ class JudgeExecutor:
         except (ValueError, KeyError, TypeError):
             return ExecutionResult("system_error", "runtime_profile_mismatch")
         submission = job["submission"]
+        if sample_console(job):
+            self = copy.copy(self)
+            self._sample_console = True
         language = submission["language"]
         source_code = submission["source_code"]
         started_at = time.monotonic()
@@ -469,11 +490,16 @@ class JudgeExecutor:
             if getattr(compiled, "execution_error", None):
                 return ExecutionResult("system_error", compiled.execution_error)
             if compiled.returncode != 0 or not python_bytecode_ready(language, job_dir, plan.source.name):
-                return ExecutionResult("compile_error", self._compiler_message(compiled) or "Python bytecode was not produced")
+                return ExecutionResult("compile_error", self._compiler_message(
+                    compiled, sample=getattr(self, "_sample_console", False)) or "Python bytecode was not produced")
         return plan.run
 
     @staticmethod
-    def _compiler_message(completed):
+    def _compiler_message(completed, *, sample=False):
+        if sample:
+            streams = [value for value in (completed.stderr, completed.stdout) if value]
+            message = "\n".join(streams)
+            return console_prefix(re.sub(r"[\ud800-\udfff]", "\ufffd", message), SAMPLE_CONSOLE_BYTES)
         streams = [str(value).strip() for value in (completed.stderr, completed.stdout) if value and str(value).strip()]
         limit = 4000 if len(streams) == 1 else 1999
         message = "\n".join(value[-limit:] for value in streams)
@@ -490,6 +516,9 @@ class JudgeExecutor:
                 diagnostic_runner = copy.copy(self)
                 diagnostic_runner.text_capture_limit_bytes = 16 * 1024
                 diagnostic_runner.text_capture_tail = True
+                if getattr(self, "_sample_console", False):
+                    diagnostic_runner.text_capture_limit_bytes = SAMPLE_CONSOLE_BYTES + 1
+                    diagnostic_runner.text_capture_tail = False
                 diagnostic_runner._compiler_plan = artifact_plan
                 return diagnostic_runner._run_command(command, cwd, timeout_seconds=timeout_seconds, memory_limit_mb=2048, environment=environment)
         finally:
@@ -592,8 +621,9 @@ class JudgeExecutor:
         output_budget = (MAX_REFERENCE_OUTPUT_BYTES * (len(testcases) if reference_output_batch(job) else 1)
                          if reference else MAX_RUN_OUTPUT_BYTES)
         cases_by_order = {int(testcase["display_order"]): testcase for testcase in testcases}
+        console_budget = SAMPLE_CONSOLE_BYTES
         def observe(result):
-            nonlocal first_failure, output_budget
+            nonlocal first_failure, output_budget, console_budget
             if result.result.status != "accepted" and (
                 first_failure is None
                 or (job.get("scoring_mode") == "ioi" and result.result.status == "system_error"
@@ -603,6 +633,10 @@ class JudgeExecutor:
             value = {"index": result.order, "final_status": result.result.status,
                      "runtime_ms": result.result.runtime_ms, "memory_kb": result.result.memory_kb,
                      "judge_message": (result.result.message or "")[-2048:]}
+            if sample_console(job) and result.result.status == "runtime_error":
+                detail = console_prefix(result.result.message or "", console_budget)
+                console_budget = max(0, console_budget - len(detail.encode("utf-8")))
+                value["judge_message"] = detail
             if result.attempts > 1:
                 value.update(attempts=result.attempts, retry_reason=result.retry_reason)
             if result.timing is not None:
@@ -1228,14 +1262,20 @@ class JudgeExecutor:
         if getattr(completed, "output_limit_exceeded", False):
             return outcome(self._execution_result("output_limit_exceeded", f"output limit exceeded on testcase {order}", order, runtime_ms=runtime_ms, memory_kb=memory_kb))
         if completed.returncode != 0:
-            file_failure = (native_files.failure_summary(completed)
-                            if native_files is not None and getattr(completed,'native_file_io',False)
-                            else None)
+            file_failure = None
+            if native_files is not None and getattr(completed, "native_file_io", False):
+                if sample_console(job):
+                    file_failure = native_files.failure_summary(completed, console_limit=SAMPLE_CONSOLE_BYTES + 1)
+                else:
+                    file_failure = native_files.failure_summary(completed)
             if (file_failure.memory_limit_result if file_failure is not None
                     else self._is_memory_limit_result(completed)):
                 return outcome(self._execution_result("memory_limit_exceeded", f"memory limit exceeded on testcase {order}", order, runtime_ms=runtime_ms, memory_kb=memory_kb))
             detail = (file_failure.runtime_error_tail if file_failure is not None
                       else (completed.stderr or completed.stdout)[-4000:])
+            if sample_console(job):
+                detail = (file_failure.runtime_error_tail if file_failure is not None else completed.stderr)
+                detail = (detail or f"Process exited with status {completed.returncode}")[:SAMPLE_CONSOLE_BYTES + 1]
             if job.get("_interactor"):
                 detail = "interactive program exited abnormally"
             return outcome(self._execution_result("runtime_error", detail, order, runtime_ms=runtime_ms, memory_kb=memory_kb))

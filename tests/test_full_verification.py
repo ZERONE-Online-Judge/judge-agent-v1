@@ -178,3 +178,33 @@ def test_judge_roles_share_the_exact_output_boundary(tmp_path, kind, extra, expe
 # The host interpreter/compiler only exercises verdict semantics here.
 # Exact catalog toolchains are exercised by the isolated staging harness.
 pytestmark = pytest.mark.usefixtures("host_runtime_for_verdict_semantics")
+
+
+def test_sample_diagnostics_keep_first_error_only_in_console_jobs(tmp_path):
+    executor = JudgeExecutor(tmp_path, sandbox_mode='local', testcase_parallelism=1)
+    def check(key, source):
+        return executor.judge(versioned({
+            'judge_job_id': key, 'collect_all_results': True,
+            'problem': {'time_limit_ms': 2000, 'memory_limit_mb': 256},
+            'submission': {'submission_kind': 'operator_test', 'submission_id': key,
+                           'language': 'python313', 'source_code': source},
+            'testcases': [{'display_order': 1, 'input_text': '', 'output_text': '',
+                           'input_storage_key': 'in', 'output_storage_key': 'out'}]}))
+    code = 'import sys;sys.stderr.write("FIRST" + "x"*20000 + "LAST");sys.exit(1)'
+    sample = check('sample-console', code)
+    assert sample.status == 'runtime_error'
+    assert sample.testcase_results[0]['judge_message'] == 'FIRST' + 'x'*20000 + 'LAST'
+    assert len(check('operator', code).testcase_results[0]['judge_message']) == 2048
+
+
+def test_sample_compiler_preserves_sources_and_bounds_excess_output():
+    import subprocess
+    from app.executor import SAMPLE_CONSOLE_BYTES, SAMPLE_TRUNCATED
+    diagnostic = "Main.c:3:15: error: expected ';'\n 3 | puts(\"hi\")\n   |           ^\n"
+    compiler = subprocess.CompletedProcess(['gcc'], 1, '', diagnostic + 'note\n'*5000)
+    assert JudgeExecutor._compiler_message(compiler, sample=True) == compiler.stderr
+    assert len(JudgeExecutor._compiler_message(compiler)) == 4000
+    compiler.stderr += '가' * SAMPLE_CONSOLE_BYTES
+    message = JudgeExecutor._compiler_message(compiler, sample=True)
+    assert message.startswith(diagnostic) and message.endswith(SAMPLE_TRUNCATED)
+    assert len(message.removesuffix(SAMPLE_TRUNCATED).encode()) <= SAMPLE_CONSOLE_BYTES
