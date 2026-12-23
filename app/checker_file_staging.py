@@ -188,10 +188,13 @@ class CheckerCaseStaging:
         if name not in NAMES: raise ValueError('Unknown checker file role')
         return self.policy.paths[name]
 
-    def reservation_ready(self):
+    def reservation_ready(self, *, require_empty=False):
         """Before participant launch: three actual inodes/aliases, no content claim."""
         with self._lock:
             self._live()
+            if require_empty:
+                _need(not self._written and not self._contexts, 'Checker staging was consumed')
+                return self._reservation.actor_ready(require_empty=True)
             return self._reservation.actor_ready()
 
     def _write(self,name,blocks,total):

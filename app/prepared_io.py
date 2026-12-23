@@ -192,4 +192,7 @@ def prepared_checker(executor, job_dir, job):
         from .runtime_policy import compilation_plan
         plan = compilation_plan(spec['language'], destination, source_name=manifest['source_name'],
                                 output_name='checker', entrypoint=manifest['entrypoint'])
-        return PreparedChecker(plan.run, destination, language=spec['language'])
+        from .standard_tokens import prepared_build
+        sole = sum(f.get("role") == "checker" for f in job["package_files"]) == 1
+        return PreparedChecker(plan.run, destination, language=spec['language'],
+                               standard_tokens=sole and prepared_build(spec, manifest))

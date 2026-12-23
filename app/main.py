@@ -1,4 +1,7 @@
 import faulthandler
+import copy
+import json
+from app.performance import Performance
 import signal
 import sys
 import time
@@ -175,6 +178,10 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
         runner = executor
         if "reference_output_batch" in job:
             runner = resources.enter_context(executor.reference_batch(job, cancelled=lease_lost.is_set))
+        measured = isinstance(runner, JudgeExecutor) and getattr(runner, "sandbox_mode", None) == "isolate"
+        if measured:
+            runner = copy.copy(runner)
+            runner._performance = Performance()
         result = runner.judge(job, progress=report_progress, case_progress=report_case,
                                 cancelled=lease_lost.is_set)
         report = dict(
@@ -188,6 +195,12 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
             memory_kb=result.memory_kb,
             **({"testcase_results": result.testcase_results} if result.testcase_results is not None else {}),
         )
+        if measured:
+            details = runner._performance.result()
+            report['performance'] = details
+            summary = {k: v for k,v in details.items() if k != 'spans'}
+            print(f"[judge-agent] job={job['judge_job_id']} stage=performance " +
+                  json.dumps(summary, separators=(',', ':')), flush=True)
         attempts = 3 if result.testcase_results is not None else 1
         for attempt in range(attempts):
             check_lease()

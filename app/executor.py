@@ -29,7 +29,7 @@ from collections.abc import Callable
 
 from app.settings import DEFAULT_OUTPUT_LIMIT_BYTES, settings
 from app.cpu_pool import production_pool
-from app import interactive
+from app import interactive, performance, standard_tokens
 from app.checker_cache import CheckerCache
 from app.memory_pool import (MemoryPool, physical_budget_mib, check_healthy,
     quarantine, WorkerUnhealthyError, ResourceCapacityError)
@@ -44,7 +44,7 @@ from app.judge_catalog import CATALOG_ID, CATALOG_DIGEST, TIME, MEMORY, assert_a
 from app.object_urls import resolve_object_url
 from app.object_http import ObjectReadPool, configured_origins
 from app.process_wait import ProcessExitWaiter, redirected_streams, run_redirected
-from app.native_file_io import NativeCaseFiles, eligible as native_file_eligible
+from app.native_file_io import BlankReservations, NativeCaseFiles, eligible as native_file_eligible
 
 
 class UnreapedNativeSandbox(WorkerUnhealthyError):
@@ -108,6 +108,7 @@ def console_prefix(text, limit):
 # bounded Python chunks/previews have a separate conservative allowance.
 # This is an admission estimate, never a promise that old clean cache vanished.
 NATIVE_FILE_OUTPUT_CACHE_COPIES = 12
+NATIVE_PARTICIPANT_CACHE_COPIES = 7
 NATIVE_FILE_OUTPUT_HEAP_BYTES = 64 * 1024**2
 
 
@@ -170,6 +171,7 @@ class PreparedChecker:
     cwd: Path
     cached_binary: Path | None = None
     language: str = "cpp17"
+    standard_tokens: bool = False
 
 
 @dataclass(frozen=True)
@@ -284,6 +286,10 @@ class JudgeExecutor:
                 return runner._judge(job, progress, case_progress, cancelled)
         return self._judge(job, progress, case_progress, cancelled)
 
+    def _measure(self, key):
+        tracker = getattr(self, "_performance", None)
+        return tracker.measure(key) if tracker else nullcontext()
+
     def _judge(self, job: dict, progress: ProgressCallback | None = None, case_progress=None, cancelled=None) -> ExecutionResult:
         # One executor serves multiple jobs. Cancellation belongs to this job,
         # including its compiler/checker and parallel testcase worker threads.
@@ -309,6 +315,9 @@ class JudgeExecutor:
             flush=True,
         )
         self._hydrate_job_bundle(job)
+        if getattr(self, "_performance", None):
+            # Includes assignment bundle lookup/download before _judge.
+            self._performance.totals['hydrate'] = time.monotonic_ns() - self._performance.start
         print(
             f"[judge-agent] job={job_id} stage=hydrate:done elapsed={time.monotonic() - started_at:.3f}s "
             f"testcases={len(job.get('testcases') or [])}",
@@ -332,7 +341,8 @@ class JudgeExecutor:
                 if progress:
                     progress("preparing", 0 if testcase_total is not None else None, testcase_total)
                 prepare_started_at = time.monotonic()
-                prepared = self._prepare_command(job_dir, language, source_code)
+                with self._measure('compile'):
+                    prepared = self._prepare_command(job_dir, language, source_code)
                 print(
                     f"[judge-agent] job={job_id} stage=prepare:done elapsed={time.monotonic() - prepare_started_at:.3f}s",
                     flush=True,
@@ -342,7 +352,8 @@ class JudgeExecutor:
                 testcases = job.get("testcases") or []
                 if testcases:
                     source_hash = hashlib.sha256(source_code.encode("utf-8")).hexdigest()
-                    result = self._run_testcases(prepared, job_dir, job, testcases, source_hash, progress, case_progress)
+                    with self._measure('suite'):
+                        result = self._run_testcases(prepared, job_dir, job, testcases, source_hash, progress, case_progress)
                 else:
                     result = self._run_final(prepared, job_dir, job)
                 print(
@@ -569,8 +580,10 @@ class JudgeExecutor:
                              shm_journal=getattr(settings, "native_taskfs_shm_journal", False),
                              cancelled=getattr(self, "_cancelled", None)) as pool:
             runner._native_taskfs_pool = pool
-            return runner._run_testcases_impl(command, job_dir, job, testcases, source_hash,
-                                             progress, case_progress)
+            with BlankReservations(testcases) as blanks:
+                runner._blanks = blanks
+                return runner._run_testcases_impl(command, job_dir, job, testcases, source_hash,
+                                                   progress, case_progress)
 
     @staticmethod
     def _interactors(job):
@@ -600,7 +613,8 @@ class JudgeExecutor:
             if isinstance(actor, ExecutionResult):
                 return actor
             job = {**job, "_interactor": actor}
-        checker = None if reference else self._prepare_job_checker(job_dir, job)
+        with self._measure('checker_prepare'):
+            checker = None if reference else self._prepare_job_checker(job_dir, job)
         if isinstance(checker, ExecutionResult):
             return checker
         # Freeze the shared compiler outputs before any case directory exists.
@@ -608,6 +622,18 @@ class JudgeExecutor:
         job = {**job, "_native_artifacts": self._runtime_artifact_paths(
             job_dir, job.get("submission", {}).get("language"),
         )} if self.sandbox_mode == "isolate" else job
+        if (getattr(self, '_blanks', None) is not None and not actors and not reference
+                and len(testcases) > 1 and job.get("_native_artifacts")):
+            # Build once on the private host side. Never mount this directory
+            # into the box: each invocation receives a fresh finite copy.
+            root = job_dir / ".submission-template"
+            root.mkdir()
+            for relative in job["_native_artifacts"]:
+                self._check_cancelled()
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(job_dir / relative, target)
+            self._submission_template = root
         total = len(testcases)
         # scoring_mode is supplied by the authenticated assignment endpoint,
         # never by a participant's source or its archive. Independent subtasks
@@ -676,6 +702,8 @@ class JudgeExecutor:
         # One pair uses two private arenas and CPU leases. Do not split
         # those resources between partially started conversations.
         worker_count = 1 if actors else min(self.testcase_parallelism, total)
+        if getattr(self, '_performance', None):
+            self._performance.fields['workers'] = worker_count
         sandbox_container_id: str | None = None
         print(
             f"[judge-agent] job={job_id} stage=testcases:start total={total} workers={worker_count}",
@@ -990,6 +1018,15 @@ class JudgeExecutor:
                     paths.append(path.relative_to(job_dir))
         return tuple(sorted(paths))
 
+    def _admit_case(self, required_mib):
+        lease = self._memory_stage(required_mib)
+        if not getattr(self, '_performance', None):
+            return lease
+        quantum = MemoryPool.quantum_mib
+        budget = physical_budget_mib(settings.memory_budget_mb)
+        return performance.admission(lease, math.ceil(required_mib / quantum) * quantum, budget // quantum * quantum)
+
+    @performance.measured_case
     def _run_single_testcase(
         self,
         command: list[str],
@@ -1017,8 +1054,15 @@ class JudgeExecutor:
             if (getattr(settings,'native_file_io_bounded_memory',False) and native_eligible
                     and type(self.output_limit_bytes) is int and self.output_limit_bytes==DEFAULT_OUTPUT_LIMIT_BYTES
                     and type(capture_limit) is int and 0<=capture_limit<=MAX_CASE_OUTPUT_BYTES):
-                output_bytes = NATIVE_FILE_OUTPUT_CACHE_COPIES*self.output_limit_bytes + NATIVE_FILE_OUTPUT_HEAP_BYTES
-                bounded_mb = process_mb + 512 + math.ceil((output_bytes + 3*input_cost + 3*expected_cost)/1024**2)
+                # Non-interactive native actors never coexist. Charge each
+                # phase for its process and all its live output pages (including
+                # loop backing and prior contestant pages during the checker).
+                unit = self.output_limit_bytes
+                contestant = participant_mb * 1024**2 + NATIVE_PARTICIPANT_CACHE_COPIES * unit
+                checking = settings.sandbox_memory_mb * 1024**2 + NATIVE_FILE_OUTPUT_CACHE_COPIES * unit
+                peak_bytes = max(contestant, checking if checker else 0)
+                bounded_mb = 512 + math.ceil((peak_bytes + NATIVE_FILE_OUTPUT_HEAP_BYTES
+                                              + 3*input_cost + 3*expected_cost)/1024**2)
                 # This private helper must return only an enum on fallback.
                 # Its owner/decoded strings/frame are gone before any new wait.
                 result = self._try_bounded_native_case(command,job_dir,job,testcase,checker,source_hash,
@@ -1027,7 +1071,7 @@ class JudgeExecutor:
                     return result
                 native_eligible = False  # Re-decode once under the full legacy reservation.
             io_mb = 512 + math.ceil((20*self.output_limit_bytes + 3*input_cost + 3*expected_cost)/1024**2)
-            with self._memory_stage(process_mb + io_mb):
+            with self._admit_case(process_mb + io_mb):
                 context = (NativeCaseFiles(self.work_root,job_dir,job.get('judge_job_id'),order,
                                             cancelled=getattr(self,'_cancelled',None),
                                             **({'checker':checker} if checker is not None else {}))
@@ -1058,7 +1102,7 @@ class JudgeExecutor:
         """Prepare and execute under one lease; never upgrade or retain on fallback."""
         order=int(testcase['display_order']);job_id=str(job.get('judge_job_id')or'-')
         started_at=time.monotonic()
-        with self._memory_stage(required_mib):
+        with self._admit_case(required_mib):
             with NativeCaseFiles(self.work_root,job_dir,job.get('judge_job_id'),order,
                     cancelled=getattr(self,'_cancelled',None),
                     **({'checker':checker}if checker is not None else{}))as owner:
@@ -1071,6 +1115,10 @@ class JudgeExecutor:
                     expected_text=self._case_text(testcase,'output')
                     print(f"[judge-agent] job={job_id} testcase={order} stage=read-output:done elapsed={time.monotonic()-started_at:.3f}s",flush=True)
                     normalized=self._normalize_input_text(input_text)
+                    if (getattr(checker, 'standard_tokens', False) and job.get('scoring_mode') != 'ioi'
+                            and not job.get('_interactor') and not reference_output(job)):
+                        owner.tokens = standard_tokens.tokens(expected_text)
+                        owner.blanks = getattr(self, '_blanks', None)
                     if not owner.prepare(expected_text,**({'normalized_input':normalized}if checker is not None else{})):
                         return _CasePreparation.LEGACY_FALLBACK
                 except (CancelledError,WorkerUnhealthyError,TaskFSCapacityError):
@@ -1153,6 +1201,7 @@ class JudgeExecutor:
         timing = None
         guest_cpu = isolate_box_id = None
         def outcome(result):
+            performance.mark("cleanup")
             return TestcaseRunResult(order, result, timing=timing,
                                      guest_cpu=guest_cpu, isolate_box_id=isolate_box_id)
         try:
@@ -1177,12 +1226,13 @@ class JudgeExecutor:
                 input_text,expected_text,normalized_input=(prepared_native.input_text,
                     prepared_native.expected_text,prepared_native.normalized_input)
             case_command = command
+            template = getattr(self, "_submission_template", None)
             if self.sandbox_mode == "isolate":
                 # Do not expose sibling cases or checker answer files to submissions.
                 artifacts = job.get("_native_artifacts")
                 if artifacts is None:
                     artifacts = self._runtime_artifact_paths(job_dir, job["submission"]["language"])
-                for relative in artifacts:
+                for relative in (() if template is not None else artifacts):
                     target = case_dir / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(job_dir / relative, target)
@@ -1191,7 +1241,11 @@ class JudgeExecutor:
                                 else str(case_dir / part[len(prefix):]) if part.startswith(prefix)
                                 else part for part in command]
             print(f"[judge-agent] job={job_id} testcase={order} stage=run:start", flush=True)
+            performance.mark("isolation")
             runner = self
+            if template is not None:
+                runner = copy.copy(self)
+                runner._case_template = template
             if reference_output(job):
                 # The reference artifact retains the full output within its storage cap.
                 runner = copy.copy(self)
@@ -1214,6 +1268,7 @@ class JudgeExecutor:
                     environment=execution_environment(job["submission"]["language"], case_dir),
                     **({'native_files':native_files} if native_files is not None else {}),
                 )
+            performance.mark('post')
             if (prepared_native is not None and not getattr(completed,'native_file_io',False)
                     and not getattr(completed,'execution_error',None)):
                 native_files.unhealthy('bounded_native_completion_unconfirmed')
@@ -1281,10 +1336,16 @@ class JudgeExecutor:
             return outcome(self._execution_result("runtime_error", detail, order, runtime_ms=runtime_ms, memory_kb=memory_kb))
         if reference_output(job):
             return outcome(self._execution_result("accepted", None, runtime_ms=runtime_ms, memory_kb=memory_kb))
+        performance.mark("checker")
         case_label = self._testcase_label(testcase)
         if checker:
+            if (native_files is not None and getattr(completed, 'native_file_io', False)
+                    and getattr(native_files, 'matched', False) is True):
+                performance.count("fast_checks")
+                return outcome(self._execution_result("accepted", None, runtime_ms=runtime_ms, memory_kb=memory_kb))
             checker_runner=(self._run_checker_file if native_files is not None
                             and getattr(completed,'native_file_io',False) else self._run_checker)
+            performance.count("isolated_checks")
             checker_result = checker_runner(
                 checker,
                 case_dir,
@@ -1361,7 +1422,8 @@ class JudgeExecutor:
                     return cached
                 shutil.copy2(cached, checker_dir/"checker")
             self.checker_cache.prune()
-            return PreparedChecker([str(checker_dir/"checker")], checker_dir, cached_binary=cached, language=language)
+            return PreparedChecker([str(checker_dir/"checker")], checker_dir, cached_binary=cached, language=language,
+                standard_tokens=len(checker_files) == 1 and standard_tokens.local_build(language, filename, content, resources))
         entrypoint = Path(filename).stem
         if profile["artifact"] == "classes":
             text = content.decode("utf-8-sig")
@@ -1827,9 +1889,11 @@ class JudgeExecutor:
             cpu_lease=self.cpu_pool.lease(cancelled=getattr(self, "_cancelled", None))
             if checker_invocation is not None:cpu_lease=checker_invocation.resource(cpu_lease,'cpu')
             with cpu_lease as (box_id, cpu):
+                performance.acquired()
                 completed = self._run_isolate_box(command, cwd, timeout_seconds, stdin, mount_root, memory_limit_mb, box_id, environment=environment,
                     **({'native_files':native_files} if native_files is not None else {}),
                     **({'checker_invocation':checker_invocation} if checker_invocation is not None else {}))
+                performance.releasing()
                 completed.guest_cpu, completed.isolate_box_id = cpu, box_id
                 return completed
         box_id = self._next_isolate_box_id()
@@ -1926,7 +1990,10 @@ class JudgeExecutor:
             mount_root.mkdir(parents=True, exist_ok=True)
             immutable = (Path("/opt/zoj/toolchains"), Path("/usr/local/lib/zoj-jdk"),
                          Path("/usr/local/lib/zoj-python311"))
-            stage_tree(mount_root, arena.work, command=command, immutable_roots=immutable)
+            source = getattr(self, '_case_template', mount_root)
+            stage_tree(source, arena.work, command=command, immutable_roots=immutable)
+            if source != mount_root:
+                performance.count("reused_templates")
             if checker_invocation is not None:checker_invocation.apply(arena,mount_root,command)
             # A configured /tmp work root needs its inside mountpoint to exist
             # within the replacement /tmp; Isolate never creates descendants
@@ -2130,6 +2197,8 @@ class JudgeExecutor:
             completed.output_limit_exceeded = output_limit_exceeded
             # A program can exit 137 or send itself SIGKILL without an OOM.
             completed.isolate_oom_killed = "cg-oom-killed" in meta
+            if native_files is not None and capture_ready and returncode == 0 and not completed.isolate_oom_killed:
+                native_files.can_compare = True
             return completed
         except FileNotFoundError as error:
             failed = subprocess.CompletedProcess(command, 127, "", str(error))
@@ -2152,6 +2221,7 @@ class JudgeExecutor:
             completed.execution_error = "채점 실행 감시 시간이 초과되어 측정 결과를 확인하지 못했습니다."
             return completed
         finally:
+            performance.cleanup()
             if native_files is not None:
                 native_files.finish_invocation(cleanup=lambda:cleanup_isolate_box(box_id),
                     attempted=isolate_attempted,ready=capture_ready,arena=arena,

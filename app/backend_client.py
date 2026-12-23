@@ -145,6 +145,7 @@ class BackendClient:
         runtime_ms: int | None = None,
         memory_kb: int | None = None,
         testcase_results: list[dict] | None = None,
+        performance: dict | None = None,
     ) -> None:
         self._request(
             "POST",
@@ -156,6 +157,7 @@ class BackendClient:
                 "compile_message": compile_message,
                 "judge_message": judge_message,
                 "failed_testcase_order": failed_testcase_order,
+                **({"performance": performance} if performance is not None else {}),
                 "runtime_ms": runtime_ms,
                 "memory_kb": memory_kb,
                 **({"testcase_results": testcase_results} if testcase_results is not None else {}),

@@ -1,7 +1,7 @@
 """Opt-in, per-case native output ownership; no resource policy reductions.
 
-Input/expected strings remain legacy decoded values. Only known no-checker
-cases use this owner; it never executes an actor or obtains CPU/arena leases.
+The owner never executes an actor or obtains CPU/arena leases. The only
+pooled items are empty, verified reservations local to one submission.
 """
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
@@ -11,8 +11,11 @@ import os
 from pathlib import Path
 import stat
 from uuid import uuid4
+from threading import Lock
 
 from .case_file_text import snapshot_snippet
+from . import performance, standard_tokens
+from .output_files import FileSnapshot
 from .checker_file_staging import CheckerCaseStaging
 from .disk_spool import (DiskReservationSet, DiskReservationCapacity,
                          DiskReservationUnsupported, DiskReservationError)
@@ -137,6 +140,40 @@ class CheckerInvocation:
                 and all(stream.closed for stream in self.parent.streams))
 
 
+class BlankReservations:
+    """Job-local, never recycle an inode that held case data.
+
+    Fallback paths consume their own slot. Slot paths are disjoint from
+    testcase numbers so case cleanup cannot remove another worker's files.
+    """
+    def __init__(self, cases):
+        self.lock = Lock()
+        self.last = max((int(t.get('display_order', 0)) for t in cases), default=0)
+        self.free = []
+
+    def acquire(self):
+        with self.lock:
+            if self.free:
+                return self.free.pop(), None
+            if self.last >= 2147483647:
+                return None, None
+            self.last += 1
+            return None, self.last
+
+    def recycle(self, blank):
+        with self.lock:
+            self.free.append(blank)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        # All worker threads have joined. Attempt every close on failure.
+        with ExitStack() as stack:
+            while self.free:
+                stack.callback(self.free.pop().close)
+
+
 class NativeCaseFiles:
     """Own every new resource until the case's memory stage exits.
 
@@ -153,6 +190,8 @@ class NativeCaseFiles:
         self._unsafe = self._closed = False
         self.expected_relative = None
         self.order,self.checker=order,checker
+        self.tokens = self.deferred_text = self.blanks = None
+        self.can_compare = self.matched = False
         self.checker_files=self.checker_context=self.checker_invocation=None
 
     def unhealthy(self, reason, cause=None):
@@ -177,6 +216,22 @@ class NativeCaseFiles:
                 for block in _encoded_chunks(normalized_input,self.cancelled):
                     input_size+=len(block)
                     if input_size>STREAM_LIMIT_BYTES:raise _Unsupported('Checker input exceeds the unchanged byte cap')
+            slot = self.order
+            if self.blanks is not None and self.tokens and input_size <= standard_tokens.MAX_BYTES:
+                blank, number = self.blanks.acquire()
+                if blank is not None:
+                    self._transfer_from(blank)
+                    self.deferred_text = normalized_input, expected_text
+                    self.reservation.actor_ready(require_empty=True)
+                    self.checker_files.reservation_ready(require_empty=True)
+                    return True
+                if number is not None:
+                    slot = number
+                    input_size = size = standard_tokens.MAX_BYTES
+                else:
+                    self.blanks = None
+            else:
+                self.blanks = None
             base = self.job_dir/'.case-file-io'
             base.mkdir(mode=0o700, exist_ok=True)
             info = base.lstat()
@@ -198,10 +253,13 @@ class NativeCaseFiles:
                 destinations,workspace_root=self.work_root,cancelled=self.cancelled)
             self.spool.use_reserved_outputs(self.reservation,paths)
             if self.checker is not None:
-                self.checker_files=CheckerCaseStaging.reserve(self.work_root,self.job_dir,self.owner,self.order,
+                self.checker_files=CheckerCaseStaging.reserve(self.work_root,self.job_dir,self.owner,slot,
                     {'input':input_size,'actual':STREAM_LIMIT_BYTES,'expected':size},cancelled=self.cancelled)
-                self.checker_files.write_text('input',normalized_input)
-                self.checker_files.write_text('expected',expected_text)
+                if self.tokens:
+                    self.deferred_text = normalized_input, expected_text
+                else:
+                    self.checker_files.write_text('input',normalized_input)
+                    self.checker_files.write_text('expected',expected_text)
                 self.reservation.actor_ready();self.checker_files.reservation_ready()
                 return True
             with self.reservation.writer(self.expected_relative) as writer:
@@ -256,10 +314,17 @@ class NativeCaseFiles:
                 cleanup()
             if ready:
                 try:
-                    pending = self.spool.capture(stdout,stderr,
-                        arena_device=arena.streams.stat().st_dev,
-                        actor_cleanup_confirmed=True,cancelled=self.cancelled)
-                    self.capture = pending.close_sources_and_adopt()
+                    if self.can_compare and self.tokens:
+                        performance.mark('checker')
+                        try:
+                            self.matched = self._compare_stopped(arena, stdout, stderr)
+                        finally:
+                            performance.mark('cleanup')
+                    if not self.matched:
+                        pending = self.spool.capture(stdout,stderr,
+                            arena_device=arena.streams.stat().st_dev,
+                            actor_cleanup_confirmed=True,cancelled=self.cancelled)
+                        self.capture = pending.close_sources_and_adopt()
                 except CancelledError as error:
                     deferred = error
                 except OSError as error:
@@ -288,6 +353,24 @@ class NativeCaseFiles:
             arena.actor_cleanup_confirmed = True
         if deferred is not None:
             raise deferred
+
+    def _compare_stopped(self, arena, stdout, stderr):
+        # The box is gone. Borrow both stopped streams only inside this
+        # invocation, never across the reset/release of a TaskFS slot.
+        device = arena.streams.stat().st_dev
+        if device == self.identity[0]:
+            self.unhealthy('native_file_io_arena_device_changed')
+        inodes = set()
+        for stream in (stdout, stderr):
+            stream.flush()
+            info = os.fstat(stream.fileno())
+            if (info.st_dev != device or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.geteuid() or info.st_nlink not in (0, 1)
+                    or info.st_size > STREAM_LIMIT_BYTES or info.st_ino in inodes):
+                self.unhealthy('native_file_io_stream_identity_changed')
+            inodes.add(info.st_ino)
+        with FileSnapshot(stdout.fileno()) as actual:
+            return standard_tokens.matches(self.tokens, actual, self.cancelled)
 
     def compare(self):
         if self.capture is None:
@@ -325,6 +408,11 @@ class NativeCaseFiles:
                 or any(not stream.closed for stream in self.streams)):
             self.unhealthy('native_checker_participant_handoff_unconfirmed')
         try:
+            if self.deferred_text is not None:
+                normalized, expected = self.deferred_text
+                self.checker_files.write_text('input', normalized)
+                self.checker_files.write_text('expected', expected)
+                self.deferred_text = None
             with self.capture.snapshot_lease('stdout') as actual:
                 self.checker_files.write_snapshot('actual',actual)
             self.checker_context=self.checker_files.stage_context()
@@ -353,12 +441,27 @@ class NativeCaseFiles:
         except CancelledError:raise
         except Exception as error:self.unhealthy('native_checker_actual_snippet_unconfirmed',error)
 
+    def _transfer_from(self, other):
+        self.owner = other.owner
+        self.directory, self.identity = other.directory, other.identity
+        self.reservation, self.spool = other.reservation, other.spool
+        self.checker_files = other.checker_files
+        other.reservation = other.spool = other.directory = other.checker_files = None
+        other._closed = True
+
     def close(self):
         if self._closed:
             return
         if self._unsafe:
             self.unhealthy('native_file_io_cleanup_requires_quarantine')
         try:
+            if self.matched and self.blanks is not None and self.capture is None:
+                if self.checker_context is not None or any(not stream.closed for stream in self.streams):
+                    self.unhealthy('native_file_io_blank_still_busy')
+                blank = NativeCaseFiles(self.work_root, self.job_dir, self.owner.job_id, self.order)
+                blank._transfer_from(self)
+                self.blanks.recycle(blank)
+                return
             if self.checker_context is not None:self.end_checker()
             if self.checker_files is not None:self.checker_files.close()
             if self.capture is not None:
@@ -382,5 +485,7 @@ class NativeCaseFiles:
     def __enter__(self):
         return self
 
-    def __exit__(self,*_):
+    def __exit__(self, error_type, *_):
+        if error_type is not None:
+            self.blanks = None
         self.close()

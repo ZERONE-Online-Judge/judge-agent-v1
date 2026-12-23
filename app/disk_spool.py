@@ -564,7 +564,7 @@ class DiskReservationSet:
             return True
 
     @_validated_operation
-    def actor_ready(self):
+    def actor_ready(self, *, require_empty=False):
         """Pre-actor barrier only, never an actor/resource lease acquisition.
 
         Preparation aliases must be closed, all destinations must still exist,
@@ -579,6 +579,9 @@ class DiskReservationSet:
                   'A consumed destination reservation cannot admit another actor')
             _need(all(e.bound is None or e.bound._state == 'open' for e in self._entries.values()),
                   'A capture already started consuming its reservation')
+            if require_empty:
+                _need(all(self._check_entry(entry).st_size == 0 for entry in self._entries.values()),
+                      'Only unwritten reserved files may be reused')
             return self.assert_reserved()
 
     @_validated_operation

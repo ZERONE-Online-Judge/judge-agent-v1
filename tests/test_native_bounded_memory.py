@@ -48,7 +48,7 @@ def harness(base_harness,monkeypatch):
 def amounts(h,expected='answer\n',checker=False):
     process=max(128,module.settings.sandbox_memory_mb if checker else 0)
     text=3*sys.getsizeof('one\u00a0two\ufeff\n')+3*sys.getsizeof(expected)
-    bounded=process+512+math.ceil((12*h.value.output_limit_bytes+64*1024**2+text)/1024**2)
+    bounded=process+512+math.ceil(((12 if checker else 7)*h.value.output_limit_bytes+64*1024**2+text)/1024**2)
     legacy=process+512+math.ceil((20*h.value.output_limit_bytes+text)/1024**2)
     return bounded,legacy
 
