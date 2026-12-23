@@ -192,6 +192,31 @@ def assert_clean(h):
     assert not memory._unhealthy.is_set()
 
 
+@pytest.mark.parametrize("native_io", [True, False])
+@pytest.mark.parametrize("metrics, expected", [
+    ({"cg-mem": "0", "max-rss": "2048"}, 2048),
+    ({"cg-mem": "invalid", "max-rss": "2048"}, 2048),
+    ({"cg-mem": "-1", "max-rss": "2048"}, 2048),
+    ({"cg-mem": "0", "max-rss": "0"}, None),
+    ({"max-rss": "-1"}, None),
+    ({}, None),
+])
+def test_memory_is_scoped_to_current_case(harness, monkeypatch, native_io, metrics, expected):
+    monkeypatch.setattr(module, "settings", replace(module.settings, native_file_io=native_io))
+    # Simulate an unrelated large child that finished earlier on this agent.
+    monkeypatch.setattr("resource.getrusage", lambda who: SimpleNamespace(ru_maxrss=131072))
+    first, _ = harness.run()
+    assert first.result.memory_kb == 77
+    meta = harness.state["meta"]
+    del meta["cg-mem"]
+    meta.update(metrics, time="0.007")
+    second, _ = harness.run()
+    assert second.result.status == "accepted"
+    assert second.result.runtime_ms == 7
+    assert second.result.memory_kb == expected
+    assert_clean(harness)
+
+
 def test_metadata_only_success_full_capture_and_original_memory_reservation(harness):
     h = harness
     result,_ = h.run()

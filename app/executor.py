@@ -1826,7 +1826,6 @@ class JudgeExecutor:
         started_at = time.monotonic()
         peak_memory_kb: int | None = None
         last_memory_sample_at = 0.0
-        baseline_child_rss_kb = self._children_maxrss_kb()
         try:
             apply_local_limits = mode == "local"
             process = subprocess.Popen(
@@ -1853,18 +1852,18 @@ class JudgeExecutor:
                 if self._exceeds_output_limit(stdout_file, stderr_file):
                     if returncode is None:
                         self._terminate_process(process)
-                    completed = self._completed_process(command, 125, stdout_file, stderr_file, started_at, peak_memory_kb, baseline_child_rss_kb)
+                    completed = self._completed_process(command, 125, stdout_file, stderr_file, started_at, peak_memory_kb)
                     completed.output_limit_exceeded = True
                     return completed
                 if returncode is not None:
                     sample = self._memory_sample_kb(process.pid, mode, sandbox_container_id)
                     peak_memory_kb = self._max_metric(peak_memory_kb, sample)
-                    return self._completed_process(command, returncode, stdout_file, stderr_file, started_at, peak_memory_kb, baseline_child_rss_kb)
+                    return self._completed_process(command, returncode, stdout_file, stderr_file, started_at, peak_memory_kb)
                 if now >= deadline:
                     self._terminate_process(process)
                     sample = self._memory_sample_kb(process.pid, mode, sandbox_container_id)
                     peak_memory_kb = self._max_metric(peak_memory_kb, sample)
-                    return self._completed_process(command, 124, stdout_file, stderr_file, started_at, peak_memory_kb, baseline_child_rss_kb, fallback_stderr="time limit exceeded")
+                    return self._completed_process(command, 124, stdout_file, stderr_file, started_at, peak_memory_kb, fallback_stderr="time limit exceeded")
                 time.sleep(0.01)
         except FileNotFoundError as error:
             return subprocess.CompletedProcess(command, 127, "", str(error))
@@ -2321,10 +2320,14 @@ class JudgeExecutor:
         return ExecutionTiming(cpu, wall, limit, wall_limit, origin, status=status)
 
     def _isolate_memory_kb(self, meta: dict[str, str]) -> int | None:
-        try:
-            return int(meta.get("cg-mem") or meta.get("max-rss") or "0") or None
-        except ValueError:
-            return None
+        for key in ("cg-mem", "max-rss"):
+            try:
+                value = int(meta.get(key, "0"))
+            except (ValueError, TypeError):
+                continue
+            if value > 0:
+                return value
+        return None
 
     def _isolate_message(self, meta: dict[str, str], returncode: int) -> str:
         if meta.get("status") == "TO":
@@ -2438,7 +2441,6 @@ class JudgeExecutor:
         stderr_file,
         started_at: float | None = None,
         memory_kb: int | None = None,
-        baseline_child_rss_kb: int | None = None,
         fallback_stderr: str = "",
         measured_runtime_ms: int | None = None,
         metadata_only: bool = False,
@@ -2455,21 +2457,10 @@ class JudgeExecutor:
         wall_runtime_ms = max(0, int((time.monotonic() - started_at) * 1000)) if started_at is not None else None
         completed.runtime_ms = measured_runtime_ms if measured_runtime_ms is not None else wall_runtime_ms
         completed.wall_runtime_ms = wall_runtime_ms
-        fallback_memory_kb = self._children_maxrss_kb()
-        if baseline_child_rss_kb is not None and fallback_memory_kb is not None and fallback_memory_kb <= baseline_child_rss_kb:
-            fallback_memory_kb = None
-        completed.memory_kb = memory_kb if memory_kb is not None else fallback_memory_kb
+        # RUSAGE_CHILDREN also includes earlier and concurrent executions.
+        # Keep a missing measurement unknown rather than attributing another run's peak.
+        completed.memory_kb = memory_kb
         return completed
-
-    def _children_maxrss_kb(self) -> int | None:
-        try:
-            import resource
-
-            value = int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
-            # macOS reports bytes, Linux reports kilobytes.
-            return value // 1024 if value > 1024 * 1024 else value
-        except Exception:
-            return None
 
     def _memory_sample_kb(self, pid: int, mode: str, sandbox_container_id: str | None) -> int | None:
         return self._process_rss_kb(pid)
