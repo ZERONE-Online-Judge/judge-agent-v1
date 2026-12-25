@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 from collections.abc import Callable
 
 from app.settings import DEFAULT_OUTPUT_LIMIT_BYTES, settings
+from app.operator_cases import CaseLog, Stream, record_streams
 from app.cpu_pool import production_pool
 from app import interactive, performance, standard_tokens
 from app.checker_cache import CheckerCache
@@ -163,6 +164,7 @@ class ExecutionResult:
     runtime_ms: int | None = None
     memory_kb: int | None = None
     testcase_results: list[dict] | None = None
+    operator_cases: list[dict] | None = None
 
 
 @dataclass(frozen=True)
@@ -352,8 +354,13 @@ class JudgeExecutor:
                 testcases = job.get("testcases") or []
                 if testcases:
                     source_hash = hashlib.sha256(source_code.encode("utf-8")).hexdigest()
+                    capture = CaseLog(len(testcases)) if job.get("operator_capture") is True else None
+                    if capture is not None:
+                        job = {**job, "_operator_log": capture}
                     with self._measure('suite'):
                         result = self._run_testcases(prepared, job_dir, job, testcases, source_hash, progress, case_progress)
+                    if capture is not None and capture.cases:
+                        result = replace(result, operator_cases=capture.cases)
                 else:
                     result = self._run_final(prepared, job_dir, job)
                 print(
@@ -713,6 +720,12 @@ class JudgeExecutor:
             progress("judging", 0, total)
 
         def confirm(result, testcase, finalized_count):
+            final = confirm_timing(result, testcase, finalized_count)
+            if "_operator_log" in job:
+                job["_operator_log"].finalize(testcase, final, self._seconds_to_ms)
+            return final
+
+        def confirm_timing(result, testcase, finalized_count):
             if worker_count == 1 and self.sandbox_mode != "isolate":
                 return result
             if not self._needs_timeout_confirmation(result, worker_count=worker_count):
@@ -745,6 +758,7 @@ class JudgeExecutor:
             if progress:
                 progress("judging", finalized_count, total, progress_phase="tle_confirmation")
             self._check_cancelled()
+            testcase.pop("_operator_io", None)
             testcase.pop("_editor_output", None)
             testcase.pop("_editor_output_total_bytes", None)
             self._remove_tree(job_dir / "cases" / f"{result.order:03d}")
@@ -1200,7 +1214,11 @@ class JudgeExecutor:
         started_at = time.monotonic()
         timing = None
         guest_cpu = isolate_box_id = None
+        completed = streams = None
         def outcome(result):
+            if (result.status != "accepted" and "_operator_log" in job and completed is not None
+                    and not getattr(completed, "execution_error", None)):
+                record_streams(testcase, completed, streams)
             performance.mark("cleanup")
             return TestcaseRunResult(order, result, timing=timing,
                                      guest_cpu=guest_cpu, isolate_box_id=isolate_box_id)
@@ -1254,6 +1272,8 @@ class JudgeExecutor:
             if job.get("_interactor"):
                 dialogue = interactive.Dialogue(runner, job["_interactor"], normalized_input,
                                                  expected_text, self._testcase_time_limit_seconds(job, testcase))
+                if "_operator_log" in job:
+                    streams = dialogue.capture = (Stream(), Stream())
                 completed = dialogue.run(case_command, case_dir, self._testcase_memory_limit_mb(job, testcase),
                                          execution_environment(job["submission"]["language"], case_dir))
             else:

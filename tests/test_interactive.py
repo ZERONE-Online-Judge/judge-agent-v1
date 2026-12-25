@@ -92,3 +92,14 @@ def test_verdict_attribution(candidate, actor, first, expected):
                else "reject" if getattr(result, "interactor_rejected", False)
                else "participant" if result.returncode else "ok")
     assert outcome == expected
+
+
+def test_operator_capture_separates_contestant_input_and_output():
+    from app.operator_cases import Stream
+    script = [sys.executable, "-u", "-c"]
+    out, stdin = Stream(), Stream()
+    exceeded, _ = relay(
+        [script + ["print(int(input())+1)"], script + ["print(10); assert input()=='11'"]],
+        (subprocess.DEVNULL, subprocess.DEVNULL), 5000, 3, lambda: None, capture=(out, stdin),
+    )
+    assert exceeded is None and stdin.prefix == b"10\n" and out.prefix == b"11\n"

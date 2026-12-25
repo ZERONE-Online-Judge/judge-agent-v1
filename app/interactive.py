@@ -37,7 +37,7 @@ def _stop(process):
     process.wait(timeout=2)
 
 
-def relay(commands, errors, limit, timeout, check):
+def relay(commands, errors, limit, timeout, check, capture=None):
     """Pump both directions with backpressure, count bytes even without newlines."""
     deadline = time.monotonic() + timeout
     with ExitStack() as stack:
@@ -73,6 +73,8 @@ def relay(commands, errors, limit, timeout, check):
                 mux.unregister(event.fileobj)
                 if mode == selectors.EVENT_READ:
                     data = os.read(src.fileno(), 65536)
+                    if capture and i == 0:
+                        capture[0].write(data)
                     sizes[i] += len(data)
                     if sizes[i] > limit:
                         exceeded = i if exceeded is None else exceeded
@@ -81,7 +83,10 @@ def relay(commands, errors, limit, timeout, check):
                         dst.close()
                         continue
                 try:
-                    data = data[os.write(dst.fileno(), data):]
+                    count = os.write(dst.fileno(), data)
+                    if capture and i == 1:
+                        capture[1].write(data[:count])
+                    data = data[count:]
                 except BlockingIOError:
                     pass
                 except BrokenPipeError:
@@ -149,7 +154,8 @@ class Dialogue:
             args = [os.path.basename(f.name) for f in (private, transcript, answer)]
             self.exceeded, self.first = relay(
                 (self.command, [*command, *args]), (self.stderr, stderr),
-                self.runner.output_limit_bytes, wall + 5, self.runner._check_cancelled)
+                self.runner.output_limit_bytes, wall + 5, self.runner._check_cancelled,
+                **({"capture": self.capture} if hasattr(self, "capture") else {}))
             info = os.fstat(transcript.fileno())
             if info.st_nlink != 1 or info.st_size > self.runner.output_limit_bytes:
                 raise RuntimeError("invalid interactor transcript")

@@ -146,6 +146,7 @@ class BackendClient:
         memory_kb: int | None = None,
         testcase_results: list[dict] | None = None,
         performance: dict | None = None,
+        operator_cases: list[dict] | None = None,
     ) -> None:
         self._request(
             "POST",
@@ -158,11 +159,12 @@ class BackendClient:
                 "judge_message": judge_message,
                 "failed_testcase_order": failed_testcase_order,
                 **({"performance": performance} if performance is not None else {}),
+                **({"operator_cases": operator_cases} if operator_cases is not None else {}),
                 "runtime_ms": runtime_ms,
                 "memory_kb": memory_kb,
                 **({"testcase_results": testcase_results} if testcase_results is not None else {}),
             },
-            timeout_seconds=120.0 if testcase_results is not None else 10.0,
+            timeout_seconds=120.0 if testcase_results is not None or operator_cases else 10.0,
         )
 
     def report_progress(

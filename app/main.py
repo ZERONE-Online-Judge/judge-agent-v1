@@ -195,6 +195,8 @@ def judge_one(client: BackendClient, executor: JudgeExecutor, job: dict, editor_
             memory_kb=result.memory_kb,
             **({"testcase_results": result.testcase_results} if result.testcase_results is not None else {}),
         )
+        if job.get("operator_capture") and getattr(result, "operator_cases", None):
+            report["operator_cases"] = result.operator_cases
         if measured:
             details = runner._performance.result()
             report['performance'] = details

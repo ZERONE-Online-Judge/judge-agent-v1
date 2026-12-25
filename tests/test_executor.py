@@ -315,6 +315,9 @@ def test_parallel_tle_is_retried_serially_and_can_be_accepted(tmp_path: Path, mo
 
 
 def test_parallel_wall_tle_is_final_only_after_serial_confirmation(tmp_path: Path, monkeypatch):
+    from app.operator_cases import CaseLog, Stream
+    import base64
+    capture = CaseLog(2)
     executor = JudgeExecutor(tmp_path, sandbox_mode="isolate", testcase_parallelism=2)
     calls: dict[int, int] = {}
 
@@ -324,6 +327,10 @@ def test_parallel_wall_tle_is_final_only_after_serial_confirmation(tmp_path: Pat
         order = int(testcase["display_order"])
         calls[order] = calls.get(order, 0) + 1
         if order == 2:
+            assert "_operator_io" not in testcase
+            stream = Stream()
+            stream.write(f"attempt {calls[order]}".encode())
+            testcase["_operator_io"] = {"out":stream}
             return _TestcaseRunResult(
                 order,
                 ExecutionResult("time_limit_exceeded", failed_testcase_order=order, runtime_ms=900),
@@ -335,7 +342,7 @@ def test_parallel_wall_tle_is_final_only_after_serial_confirmation(tmp_path: Pat
     result = executor._run_testcases(
         ["program"],
         tmp_path / "job",
-        {"judge_job_id": "job-confirmed-tle"},
+        {"judge_job_id": "job-confirmed-tle", "_operator_log":capture},
         [{"display_order": order} for order in (1, 2)],
         "source-hash",
     )
@@ -344,6 +351,11 @@ def test_parallel_wall_tle_is_final_only_after_serial_confirmation(tmp_path: Pat
     assert result.failed_testcase_order == 2
     assert result.runtime_ms == 900
     assert calls == {1: 1, 2: 2}
+    assert [case["index"] for case in capture.cases] == [2]
+    last = capture.cases[-1]
+    assert last["wall_runtime_ms"] == last["wall_limit_ms"] == 3000 and last["cpu_runtime_ms"] == 100
+    assert last["timeout_origin"] == "wall" and last["attempts"] == 2
+    assert base64.b64decode(last["out"]["data"]) == b"attempt 2"
 
 
 @pytest.mark.parametrize(
@@ -1092,3 +1104,36 @@ def test_compiler_resource_and_source_failures_remain_compile_errors(tmp_path,mo
     monkeypatch.setattr(executor,"_run_compiler",lambda *a,**k:subprocess.CompletedProcess(a[0],returncode,"",message))
     result=executor._prepare_command(tmp_path,"cpp17","int main(){}")
     assert result.status=="compile_error" and message in result.message
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_private_case_log_preserves_raw_output_and_early_stop(tmp_path, capture):
+    import base64
+    executor = JudgeExecutor(tmp_path, sandbox_mode="local")
+    result = executor.judge(versioned({
+        "judge_job_id": "private-ops",
+        "operator_capture": capture,
+        "submission": {"submission_id": "one", "language": "python313", "source_code": "print('  '+input())"},
+        "testcases": [{"display_order": i, "input_text": str(i)+"\n", "output_text": "  1\n"}
+                      for i in range(1, 4)],
+    }))
+    assert result.status == "wrong_answer" and result.failed_testcase_order == 2
+    assert result.testcase_results is None
+    if capture:
+        assert [(x["index"], x["verdict"]) for x in result.operator_cases] == [(2,"wrong_answer")]
+        assert base64.b64decode(result.operator_cases[0]["out"]["data"]) == b"  2\n"
+    else:
+        assert result.operator_cases is None
+
+
+def test_full_suite_only_captures_failed_cases(tmp_path):
+    executor = JudgeExecutor(tmp_path, sandbox_mode="local", testcase_parallelism=2)
+    result = executor.judge(versioned({
+        "judge_job_id": "operator-ioi",
+        "operator_capture": True, "collect_all_results": True, "scoring_mode":"ioi",
+        "submission": {"submission_id": "one", "language": "python313", "source_code": "print(input())"},
+        "testcases": [{"display_order": i, "input_text": str(i)+"\n", "output_text": "1\n"}
+                      for i in range(1,4)],
+    }))
+    assert [case["index"] for case in result.testcase_results] == [1, 2, 3]
+    assert [case["index"] for case in result.operator_cases] == [2, 3]
